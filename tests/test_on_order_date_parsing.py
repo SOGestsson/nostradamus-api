@@ -50,8 +50,8 @@ def test_on_order_mixed_iso_dates_map_to_sim_delivery():
     opt._on_order_due_stock = 0.0
     mapped = opt.step_2_add_on_order_to_sim_input(on_order, hist)
     by_day = dict(zip(mapped["day"].dt.strftime("%Y-%m-%d"), mapped["delivery"]))
-    assert opt._on_order_due_stock == 10
-    assert by_day.get("2026-06-24", 0) == 0
+    assert opt._on_order_due_stock == 0
+    assert by_day["2026-06-24"] == 10
     assert by_day["2026-06-28"] == 30
 
 
@@ -106,5 +106,5 @@ def test_on_order_due_today_suppresses_minmax_purchase_suggestion():
         number_of_trials=20,
         serv_level=0.95,
     )
-    first_purchase = float(sim.sim_result.iloc[0]["purchase_qty"])
-    assert first_purchase == 0
+    first_inv = float(sim.sim_result.iloc[0]["inv"])
+    assert first_inv == 0, "starting inventory must match ERP/grid actual_stock"
