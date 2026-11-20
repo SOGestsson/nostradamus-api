@@ -25,6 +25,7 @@ import logging
 from api.models import ForecastRequest, ForecastDailyResponse, ForecastDailyItemResponse
 from api.security import require_api_key
 from api.daily_forecast_utils import monthly_to_daily
+from api.item_ids import normalize_item_id
 from inventory_algorithm.classical_forecasts import (
     ClassicalForecasts,
     _auto_model_compute_peak_ratio,
@@ -664,8 +665,7 @@ def generate_forecast_daily(
             id_map = {str(v): v for v in unique_items}
             for uid, grp in panel_fcst.groupby('unique_id', sort=False):
                 try:
-                    original_item_id = id_map.get(str(uid), uid)
-                    item_id_out = int(original_item_id) if isinstance(original_item_id, (int, float)) else str(original_item_id)
+                    item_id_out = normalize_item_id(id_map.get(str(uid), uid))
                     grp = grp.sort_values('ds')
                     model_used = str(grp['model_used'].iloc[0])
                     f_dates = [pd.to_datetime(d).strftime('%Y-%m-%d') for d in grp['ds'].tolist()]
@@ -683,7 +683,7 @@ def generate_forecast_daily(
                         'periods_forecasted': len(daily_dates),
                     })
                 except Exception as e:
-                    results.append({'item_id': str(uid), 'error': str(e), 'forecast_dates': [], 'forecast': [], 'variance': []})
+                    results.append({'item_id': normalize_item_id(id_map.get(str(uid), uid)), 'error': str(e), 'forecast_dates': [], 'forecast': [], 'variance': []})
         else:
             for item_id in unique_items:
                 try:
@@ -699,7 +699,7 @@ def generate_forecast_daily(
                     u95 = quantiles['upper_95'].tolist() if quantiles and quantiles.get('upper_95') is not None else None
                     daily_dates, daily_forecast, daily_variance = monthly_to_daily(f_dates, f_vals, u70, u90, u95)
                     results.append({
-                        'item_id': int(item_id) if isinstance(item_id, (int, float)) else str(item_id),
+                        'item_id': normalize_item_id(item_id),
                         'forecast_dates': daily_dates,
                         'forecast': daily_forecast,
                         'variance': daily_variance,
@@ -708,7 +708,7 @@ def generate_forecast_daily(
                     })
                 except Exception as e:
                     results.append({
-                        'item_id': int(item_id) if isinstance(item_id, (int, float)) else str(item_id),
+                        'item_id': normalize_item_id(item_id),
                         'error': str(e),
                         'forecast_dates': [],
                         'forecast': [],

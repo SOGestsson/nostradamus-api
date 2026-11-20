@@ -18,6 +18,7 @@ import inventory_algorithm.inventory_opt_and_forecasting_package as inv
 import inventory_algorithm.simulator_class as sim
 from api.models import CoreSimInput, SimInput, SimulationRequest
 from api.deps import build_dataframes
+from api.item_ids import coerce_item_id_column
 
 router = APIRouter()
 
@@ -74,8 +75,11 @@ def coerce_sim_input_df(df: pd.DataFrame) -> pd.DataFrame:
     for col in ["forecast", "variance", "actual_sale"]:
         out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
 
+    # Ids may be numbers or text (e.g. "RK-11442", "00123"); they are returned as sent.
+    out["item_id"] = coerce_item_id_column(out["item_id"])
+
     # Ints
-    for col in ["item_id", "order_day", "delivery"]:
+    for col in ["order_day", "delivery"]:
         out[col] = pd.to_numeric(out[col], errors="coerce").fillna(0).astype("int64")
 
     return out
