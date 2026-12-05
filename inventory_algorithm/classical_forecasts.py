@@ -25,6 +25,16 @@ def _lazy_import_timegpt_client():
         raise RuntimeError("Nixtla 'nixtla' package not available. Install with `pip install nixtla`.") from e
     return NixtlaClient
 
+# ETS with a fixed component structure, so a series tagged seasonal/trend/flat
+# always gets that shape (AutoETS 'ZZZ' may drop seasonality or trend).
+# key -> (ETS model string, damped)
+FORCED_ETS_MODELS: dict[str, tuple[str, Optional[bool]]] = {
+    'ets_seasonal': ('ZZA', None),
+    'ets_trend': ('ZAN', False),
+    'ets_flat': ('ZNN', None),
+}
+
+
 # Optional local fallback models via StatsForecast
 def _lazy_import_nixtla_models():
     from statsforecast.models import (
@@ -2182,6 +2192,14 @@ class ClassicalForecasts:
 
         # Initialize model with appropriate parameters
         seasonal_models = ['auto_arima', 'auto_ets', 'seasonal_naive', 'theta', 'optimized_theta', 'auto_ces']
+
+        if model_instance is None and self.local_model in FORCED_ETS_MODELS:
+            ets_model, damped = FORCED_ETS_MODELS[self.local_model]
+            model_instance = models_dict['auto_ets'](
+                season_length=self.season_length,
+                model=ets_model,
+                damped=damped,
+            )
 
         if model_instance is None:
             if self.local_model not in models_dict:
