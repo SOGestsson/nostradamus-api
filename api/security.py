@@ -4,9 +4,9 @@ Applied as a router-level dependency in `api/v1/__init__.py`, so every `/api/v1`
 endpoint is covered without each route opting in. `/` and `/health` live on the
 app itself and stay public for container health checks.
 
-Local forecasts stay public: classical generate/jobs and LightGBM. Those models
-run in-process and do not use a Nixtla/TimeGPT key. LightGPT, simulation, and
-the rest of `/api/v1` still require `X-Api-Key`.
+Local forecasts, LightGBM, and the inventory simulation stay public. They run
+in-process and do not use a forecast key. LightGPT is not mounted. The rest of
+`/api/v1` still requires `X-Api-Key`.
 """
 import logging
 import os
@@ -30,6 +30,7 @@ LOCAL_FORECAST_PATHS = frozenset({
 LOCAL_FORECAST_PREFIXES = (
     "/api/v1/forecast/jobs/",
     "/api/v1/lightgbm/",
+    "/api/v1/simulation/",
 )
 
 
@@ -47,8 +48,8 @@ def require_api_key(
     """Reject the request unless `X-Api-Key` matches the configured `API_KEY`.
 
     Fails closed: an unset `API_KEY` rejects every request rather than
-    disabling authentication. Local classical and LightGBM forecasts are the
-    exception — they do not use a Nixtla/TimeGPT key.
+    disabling authentication. Local classical forecasts, LightGBM, and the
+    inventory simulation are the exception. They do not use a Nixtla/TimeGPT key.
     """
     global _MISSING_KEY_LOGGED
 

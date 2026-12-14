@@ -12,19 +12,15 @@ The dead-zone handler runs a relaxed mini-CV (smaller cv_h, fewer windows)
 over a small set of seasonal-aware candidates — SeasonalNaive, AutoETS,
 Theta, OptimizedTheta, HistoricAverage — and picks the winner per uid by
 WAPE with a small lag-family advantage requirement. When SeasonalNaive
-wins, a clipped peak-ratio correction is applied at the post-forecast
-stage so growing/declining year-over-year items aren't pinned to last
-year's value.
+wins, the forecast stays at last year's level: last year's sales already
+contain the growth or decline up to now.
 """
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 
-from inventory_algorithm.classical_forecasts import (
-    ClassicalForecasts,
-    _auto_model_compute_peak_ratio,
-)
+from inventory_algorithm.classical_forecasts import ClassicalForecasts
 
 
 def _make_panel(uid: str, dates: pd.DatetimeIndex, ys: list[float]) -> pd.DataFrame:
@@ -38,7 +34,7 @@ def _pick(out: pd.DataFrame, uid: str) -> str:
 
 
 def _pick_full(out: pd.DataFrame, uid: str) -> str:
-    """Return the raw model_used label including any ``:peak_ratio`` / ``:floor`` suffix."""
+    """Return the raw model_used label including any ``:floor`` suffix."""
     return str(out.loc[out['unique_id'] == uid, 'model_used'].drop_duplicates().iloc[0])
 
 
@@ -123,8 +119,8 @@ def test_broad_summer_hump_28m_produces_peaked_jul_forecast():
     Naive picks producing flat-low forecasts (Jul forecasts of 19-104
     when last year's Jul was 320-830).
 
-    Post-fix: SeasonalNaive (with optional peak_ratio correction) or
-    Theta if it has a strong CV advantage on this longer-data series.
+    Post-fix: SeasonalNaive, or Theta if it has a strong CV advantage on
+    this longer-data series.
     """
     # Mirror the actual 103401 panel structure (broad summer hump).
     ds = pd.date_range(start=pd.Timestamp('2024-01-01'), periods=28, freq='MS')
@@ -255,14 +251,13 @@ def test_event_seasonal_29m_with_leading_zeros_produces_peaked_jul_forecast():
 
 
 # ---------------------------------------------------------------------------
-# Differentiation: items with different YoY profiles get different forecasts
+# Level: the peak forecast follows each item's own last peak
 # ---------------------------------------------------------------------------
 
 
-def test_dead_zone_differentiates_growing_vs_declining_items():
-    """The whole point of the mini-CV (and peak-ratio correction): three
-    event-seasonal items with the same panel length but different YoY
-    peak profiles must produce *different* Jul forecasts.
+def test_dead_zone_peak_forecast_stays_at_last_years_level():
+    """Three event-seasonal items with the same panel length but different
+    year-over-year peak profiles each forecast Jul near their own last Jul.
 
     Profiles (peaks chosen so all three pass ``_looks_event_seasonal``'s
     45% volume-concentration gate):
@@ -270,10 +265,9 @@ def test_dead_zone_differentiates_growing_vs_declining_items():
       - decline_sharp: peaks 1000 → 600 (~−40%)
       - growing: peaks 500 → 700 (+40%)
 
-    A world-class forecaster differentiates between these — either through
-    the mini-CV's per-item pick (Theta on trending items, SN on flat) or
-    through the peak-ratio correction on SN. We assert that growing items
-    forecast HIGHER than their last peak, declining items forecast LOWER.
+    Last year's peak already contains the change up to now. The forecast
+    must not apply the same change a second time: a one-off jump (a new
+    package, a campaign) would otherwise be forecast to repeat.
     """
     rng = np.random.default_rng(11)
 
@@ -306,33 +300,15 @@ def test_dead_zone_differentiates_growing_vs_declining_items():
         df, h=12, metric='wape_bias', n_windows=2
     )
 
-    yhat_flat = _yhat_for_month(out, 'flat', 7)
-    yhat_decline = _yhat_for_month(out, 'decline_sharp', 7)
-    yhat_growing = _yhat_for_month(out, 'growing', 7)
-
     last_peak = {'flat': 800.0, 'decline_sharp': 600.0, 'growing': 700.0}
 
-    # Growing item must forecast above last year's peak, declining item
-    # must forecast below — differentiation in either the model pick or
-    # the peak-ratio correction is what makes this work. We use a 5%
-    # buffer to absorb noise in the peak-ratio computation.
-    assert yhat_growing > 1.05 * last_peak['growing'], (
-        f"growing item should lift above last peak ({last_peak['growing']}); got {yhat_growing}\n"
-        f"  picks: flat={_pick_full(out, 'flat')}, "
-        f"decline={_pick_full(out, 'decline_sharp')}, "
-        f"growing={_pick_full(out, 'growing')}"
-    )
-    assert yhat_decline < 0.95 * last_peak['decline_sharp'], (
-        f"declining item should fall below last peak ({last_peak['decline_sharp']}); got {yhat_decline}\n"
-        f"  pick: {_pick_full(out, 'decline_sharp')}"
-    )
-    # Flat item should land near last peak (within ±15%) — exact pick may
-    # vary, but the YoY ratio is ~1.0 so SN+correction or Theta-no-trend
-    # should both settle close to 800.
-    assert 0.85 * last_peak['flat'] <= yhat_flat <= 1.15 * last_peak['flat'], (
-        f"flat item should track last peak ({last_peak['flat']}); got {yhat_flat}\n"
-        f"  pick: {_pick_full(out, 'flat')}"
-    )
+    for uid, peak in last_peak.items():
+        label = _pick_full(out, uid)
+        yhat_jul = _yhat_for_month(out, uid, 7)
+        assert 'peak_ratio' not in label, f"{uid}: peak correction must not be applied; got {label}"
+        assert 0.85 * peak <= yhat_jul <= 1.15 * peak, (
+            f"{uid} should track its last peak ({peak}); got {yhat_jul} (pick={label})"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -404,53 +380,3 @@ def test_dead_zone_skipped_for_short_horizon():
 
     pick = _pick(out, 'summer_h3')
     assert pick, f"expected a model pick, got empty: {pick}"
-
-
-# ---------------------------------------------------------------------------
-# Peak-ratio helper unit tests
-# ---------------------------------------------------------------------------
-
-
-def test_peak_ratio_clamps_growth():
-    """A 35% YoY peak increase should yield a ratio inside [0.7, 1.4]."""
-    n = 24
-    ds = pd.date_range('2024-01-01', periods=n, freq='MS')
-    y = np.full(n, 50.0)
-    # Locate Jul 2024 and Jul 2025 in the date range
-    for i, d in enumerate(ds):
-        if d.month == 7 and d.year == 2024:
-            y[i] = 310.0
-        if d.month == 7 and d.year == 2025:
-            y[i] = 420.0
-    g = pd.DataFrame({'unique_id': 'x', 'ds': ds, 'y': y})
-    ratio = _auto_model_compute_peak_ratio(g, season_length=12)
-    assert ratio is not None
-    assert 1.30 <= ratio <= 1.40, f"expected ~1.35 (clipped at 1.4), got {ratio}"
-
-
-def test_peak_ratio_clamps_decline():
-    """A 40% YoY peak decline should yield a ratio inside [0.7, 1.4]
-    (clipped at 0.7 since 0.6 falls below the floor)."""
-    n = 24
-    ds = pd.date_range('2024-01-01', periods=n, freq='MS')
-    y = np.full(n, 50.0)
-    for i, d in enumerate(ds):
-        if d.month == 7 and d.year == 2024:
-            y[i] = 825.0
-        if d.month == 7 and d.year == 2025:
-            y[i] = 500.0
-    g = pd.DataFrame({'unique_id': 'x', 'ds': ds, 'y': y})
-    ratio = _auto_model_compute_peak_ratio(g, season_length=12)
-    assert ratio is not None
-    assert ratio == 0.7, f"expected ratio clipped to 0.7 (from raw ~0.606), got {ratio}"
-
-
-def test_peak_ratio_returns_none_on_short_history():
-    """Less than 2 full cycles → ratio cannot be computed."""
-    n = 18
-    ds = pd.date_range('2024-01-01', periods=n, freq='MS')
-    y = np.zeros(n)
-    y[6] = 100.0  # Jul 2024 only
-    g = pd.DataFrame({'unique_id': 'x', 'ds': ds, 'y': y})
-    ratio = _auto_model_compute_peak_ratio(g, season_length=12)
-    assert ratio is None

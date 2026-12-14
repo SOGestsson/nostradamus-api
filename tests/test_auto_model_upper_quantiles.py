@@ -153,9 +153,7 @@ def test_auto_model_dead_sku_zeros_all_uppers():
     assert float(out['upper_70'].max()) <= 0.0
 
 
-def test_peak_ratio_scales_upper_quantiles():
-    from inventory_algorithm.classical_forecasts import _auto_model_compute_peak_ratio
-
+def test_seasonal_naive_keeps_last_years_peak_and_nested_uppers():
     ds = pd.date_range('2021-01-01', periods=30, freq='MS')
     peaks = {2022: 100.0, 2023: 130.0, 2024: 160.0}
     y = []
@@ -168,14 +166,13 @@ def test_peak_ratio_scales_upper_quantiles():
     out = _make_forecaster().auto_model_forecast_panel(df, h=12, metric='wape_bias', n_windows=1)
     uid_out = out.loc[out['unique_id'] == 'peak_uid'].copy()
     _assert_nesting(uid_out, 'peak_uid')
-    if 'peak_ratio' in str(uid_out['model_used'].iloc[0]):
-        ratio = _auto_model_compute_peak_ratio(
-            pd.DataFrame({'unique_id': 'peak_uid', 'ds': ds, 'y': y})
-        ).get('peak_uid', 1.0)
-        if ratio and ratio > 1.01:
-            july = uid_out.loc[pd.to_datetime(uid_out['ds']).dt.month == 7]
-            if not july.empty:
-                assert float(july['upper_95'].iloc[0]) >= float(july['yhat'].iloc[0])
+    label = str(uid_out['model_used'].iloc[0])
+    assert 'peak_ratio' not in label
+    if label.split(':')[0] == 'SeasonalNaive':
+        july = uid_out.loc[pd.to_datetime(uid_out['ds']).dt.month == 7]
+        # The peaks grew 100 -> 130 -> 160. The forecast repeats the last one.
+        assert abs(float(july['yhat'].iloc[0]) - 160.0) < 1e-6
+        assert float(july['upper_95'].iloc[0]) >= float(july['yhat'].iloc[0])
 
 
 def test_excess_quantiles_include_relative_when_baselines_given():

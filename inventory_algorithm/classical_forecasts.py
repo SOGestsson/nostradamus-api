@@ -1699,12 +1699,12 @@ def _auto_model_event_seasonal_dead_zone_select(
     # completely misses the next peak. Concrete failure observed on real
     # production items 103402/103403 (28 months, leading zeros): Theta's
     # CV WAPE 0.501 beat SN 0.556 by 11%, but Theta's Jul forecast was
-    # 19.6 vs SN+peak_ratio's 353 — an order-of-magnitude undershoot.
+    # 19.6 vs SN's ~350 — an order-of-magnitude undershoot.
     #
     # Require a stronger advantage on short series so SN is the default
-    # pivot when seasonality is detected but data is sparse. SN combined
-    # with the peak_ratio post-correction handles year-over-year
-    # growth/decline without depending on trend extrapolation.
+    # pivot when seasonality is detected but data is sparse. SN repeats
+    # last year's level, which already contains last year's growth or
+    # decline.
     cycles = float(n_obs) / float(season_length) if season_length > 0 else 0.0
     sn_advantage_required = 0.05 if cycles >= 3.0 else 0.20
     sn_wape = scores.get('SeasonalNaive')
@@ -1733,7 +1733,7 @@ def _auto_model_event_seasonal_dead_zone_select(
     else:
         # SN is the safe pivot: either it has the lowest WAPE or no non-lag
         # candidate beats it by enough margin to be trusted on this much
-        # data. The peak_ratio post-correction will adjust for YoY trend.
+        # data.
         best = 'SeasonalNaive'
 
     return best, {
@@ -1747,77 +1747,6 @@ def _auto_model_event_seasonal_dead_zone_select(
         'cycles': float(cycles),
         'sn_advantage_required': float(sn_advantage_required),
     }
-
-
-def _auto_model_compute_peak_ratio(
-    g_uid: pd.DataFrame,
-    *,
-    season_length: int,
-    min_clip: float = 0.7,
-    max_clip: float = 1.4,
-) -> Optional[float]:
-    """Year-over-year peak-month volume ratio, used to scale a SeasonalNaive
-    forecast for event-seasonal items in the dead zone.
-
-    Identifies the peak month (highest total volume across all years) and
-    returns ``current_year_peak / prior_year_peak`` clipped to a conservative
-    band so noise on a single peak can't blow up the forecast.
-
-    Returns ``None`` when:
-      - history is too short for two full seasonal cycles
-      - either the current or prior year peak observation is missing
-      - the prior year peak is non-positive (avoid divide-by-near-zero)
-
-    The clip range ``[0.7, 1.4]`` is intentionally conservative: with only
-    two cycles the ratio has high sampling variance, so we limit the
-    correction to ±30-40%. For items with three or more cycles the ratio
-    is averaged across the available pairs (more robust); the mini-CV in
-    ``_auto_model_event_seasonal_dead_zone_select`` is the primary
-    differentiator and this correction is a small additional nudge.
-    """
-    try:
-        ds_pd = pd.to_datetime(g_uid['ds'], errors='coerce').reset_index(drop=True)
-    except Exception:
-        return None
-    y = pd.to_numeric(g_uid['y'], errors='coerce').reset_index(drop=True)
-    if len(y) < 2 * int(season_length):
-        return None
-
-    # Find the peak month by total volume across all years.
-    nz = y > 0.0
-    if not bool(nz.any()):
-        return None
-    df_local = pd.DataFrame({'ds': ds_pd, 'y': y, 'm': ds_pd.dt.month, 'yr': ds_pd.dt.year})
-    vol_by_month = df_local.loc[nz, :].groupby('m')['y'].sum()
-    if vol_by_month.empty:
-        return None
-    peak_month = int(vol_by_month.idxmax())
-
-    peak_obs = (
-        df_local.loc[df_local['m'] == peak_month, ['yr', 'y']]
-        .groupby('yr', as_index=True)['y']
-        .sum()
-        .sort_index()
-    )
-    if len(peak_obs) < 2:
-        return None
-
-    # Pairwise ratios across consecutive years; average for robustness.
-    years = peak_obs.index.to_list()
-    ratios: list[float] = []
-    for i in range(1, len(years)):
-        prev = float(peak_obs.iloc[i - 1])
-        curr = float(peak_obs.iloc[i])
-        if prev <= 1e-9:
-            continue
-        ratios.append(float(curr / prev))
-    if not ratios:
-        return None
-
-    ratio = float(np.mean(ratios))
-    if not np.isfinite(ratio) or ratio <= 0:
-        return None
-    return float(np.clip(ratio, float(min_clip), float(max_clip)))
 
 
 def _auto_model_exclude_seasonal_naive(
@@ -1835,8 +1764,8 @@ def _auto_model_exclude_seasonal_naive(
       <35% of that — repeating the old seasonal profile is usually wrong.
       A *stable* recent level after the collapse is the strongest evidence the
       old seasonal values are no longer representative; SN is excluded in that
-      case too. The level-prefer reranker then steers selection to a level
-      model (HistoricAverage / WindowAverage) for the new run rate.
+      case too. HistoricAverage is not the new run rate: it averages the old
+      level in. See ``_auto_model_replace_average_after_level_shift``.
 
     Event-seasonal SKUs (e.g. Christmas-heavy) often have long off-season zero
     runs and volatile recent years; those patterns are *not* discontinuation.
@@ -1864,6 +1793,95 @@ def _auto_model_exclude_seasonal_naive(
     if prev > 1.0 and curr < 0.35 * prev:
         return True
     return False
+
+
+def _auto_model_replace_average_after_level_shift(
+    *,
+    best_by_uid: dict[str, str],
+    level_shift_uid: dict[str, bool],
+    metric_name: str,
+    wape_scores_map: dict[str, dict[str, float]],
+    bias_scores_map: dict[str, dict[str, float]],
+    rmse_scores_map: dict[str, dict[str, float]],
+    mae_scores_map: dict[str, dict[str, float]],
+    metric_scores: dict[str, dict[str, float]],
+) -> None:
+    """Drop the all-history average after a level shift; keep the next model scored.
+
+    ``level_shift_uid`` marks items whose recent months are steady and far from
+    the same months a year earlier (``_seasonal_naive_lag_regime_mismatch``).
+    The months before the shift are not the level now, so ``HistoricAverage``
+    lands between the old level and the new one. Cross-validation does not
+    protect against it: the holdout contains the shift and the training months
+    are all before it, so every model misses alike and the average can win on
+    a tie.
+
+    The replacement is whichever other model the comparison already scored
+    best. AutoETS, Theta and a 12-month average refit on the recent level and
+    can keep a yearly shape. A fixed 6-month average is not substituted: six
+    months is half a year, so on a seasonal item it would average the quiet
+    months and forecast that into the peak. The seasonal candidate list does
+    not contain it, and this step does not add it.
+
+    Same-month-last-year stays excluded; the shift is why it was removed.
+    If nothing else was scored, the average stays.
+    """
+    excluded = {'HistoricAverage', *_LAG_FAMILY_MODELS}
+    for uid, pick in list(best_by_uid.items()):
+        if pick != 'HistoricAverage' or not level_shift_uid.get(uid, False):
+            continue
+        if metric_name == 'robust':
+            rm = {m: v for m, v in rmse_scores_map.get(uid, {}).items() if m not in excluded}
+            ma = {m: v for m, v in mae_scores_map.get(uid, {}).items() if m not in excluded}
+            models = sorted(set(rm.keys()) & set(ma.keys()))
+            if not models:
+                continue
+            rmse_vals = pd.Series({m: rm.get(m, np.inf) for m in models})
+            mae_vals = pd.Series({m: ma.get(m, np.inf) for m in models})
+            total_rank = rmse_vals.rank(method='min').add(mae_vals.rank(method='min'), fill_value=0)
+            picked = str(total_rank.idxmin())
+            if np.isfinite(rmse_vals.get(picked, np.inf)):
+                best_by_uid[uid] = picked
+            continue
+        if metric_name in ('wape', 'wape_bias'):
+            wape_vals = pd.Series(
+                {
+                    m: v
+                    for m, v in wape_scores_map.get(uid, {}).items()
+                    if m not in excluded and np.isfinite(v)
+                }
+            )
+            if wape_vals.empty:
+                continue
+            bias_vals = pd.Series(
+                {m: float(bias_scores_map.get(uid, {}).get(m, np.inf)) for m in wape_vals.index}
+            )
+            if metric_name == 'wape_bias':
+                picked = _pick_model_wape_bias_penalty(
+                    wape_vals,
+                    bias_vals,
+                    rel_eps=0.02,
+                    abs_eps=0.005,
+                    bias_ok_pct=10.0,
+                    bias_scale_pct=20.0,
+                    weight=0.25,
+                )
+            else:
+                picked = (
+                    pd.DataFrame({'wape': wape_vals, 'abs_bias_pct': bias_vals.abs()})
+                    .sort_values(['wape', 'abs_bias_pct'], ascending=True)
+                    .index[0]
+                )
+            if np.isfinite(float(wape_vals.get(str(picked), np.inf))):
+                best_by_uid[uid] = str(picked)
+            continue
+        ms = {
+            m: v
+            for m, v in metric_scores.get(uid, {}).items()
+            if m not in excluded and np.isfinite(v)
+        }
+        if ms:
+            best_by_uid[uid] = str(min(ms.items(), key=lambda kv: kv[1])[0])
 
 
 def _auto_model_maybe_prefer_level_under_stable_tail(
@@ -2089,9 +2107,8 @@ def _rerank_pick_excluding_lag_family(
 
 class ClassicalForecasts:
     """
-    Plug-in forecaster with two modes:
-      - 'timegpt'   -> Nixtla TimeGPT (cloud API)
-      - 'local'     -> StatsForecast classical models (AutoARIMA/ETS/Croston/ADIDA etc.)
+    Local StatsForecast models (AutoARIMA/ETS/Croston/ADIDA and the auto model).
+    TimeGPT is refused: it called Nixtla and is not used.
     Returns monthly forecast arrays compatible with your simulator.
 
     Conventions:
@@ -2101,7 +2118,7 @@ class ClassicalForecasts:
     """
 
     def __init__(self,
-                 mode: str = 'timegpt',
+                 mode: str = 'local',
                  api_key: str | None = None,
                  model: str | None = None,     # e.g., 'timegpt-1', 'timegpt-1-long-horizon'
                  quantiles: list[float] | None = None,   # e.g., [0.1,0.5,0.8,0.95]
@@ -2118,8 +2135,7 @@ class ClassicalForecasts:
         self.season_length = season_length
 
         if self.mode == 'timegpt':
-            NixtlaClient = _lazy_import_timegpt_client()
-            self._client = NixtlaClient(api_key=api_key or os.environ.get("NIXTLA_API_KEY"))
+            raise ValueError("TimeGPT is not used. Forecasts run locally, or with LightGBM.")
 
     # ---------- TimeGPT path ----------
     def _timegpt_forecast_path(self, hist: pd.DataFrame, h: int) -> pd.DataFrame:
@@ -2377,12 +2393,8 @@ class ClassicalForecasts:
         floor_eligible_mean_uid: dict[str, float] = {}
         bucket_by_uid: dict[str, str] = {}
         exclude_seasonal_naive_uid: dict[str, bool] = {}
+        level_shift_uid: dict[str, bool] = {}
         dead_sku_uid: set[str] = set()
-        # Peak-ratio correction for event-seasonal items in the dead zone where
-        # SeasonalNaive won the mini-CV. Maps uid -> multiplicative scalar
-        # (clipped) applied to SN's forecast at output time so that genuinely
-        # growing items don't get pinned to last year's value.
-        peak_ratio_correction_uid: dict[str, float] = {}
 
         def _looks_event_seasonal(g: pd.DataFrame, season_length: int) -> bool:
             """Heuristic: demand volume mostly concentrated in 1-2 calendar months each year.
@@ -2538,6 +2550,9 @@ class ClassicalForecasts:
                 and _seasonal_naive_lag_regime_mismatch(y_full, int(season_for_models))
             ):
                 ex_sn = True
+                # Steady recent months far from the same months last year:
+                # the level has shifted. See the replacement after selection.
+                level_shift_uid[uid] = bool(is_monthly)
             # Same lag-family failure mode applies to SeasonalWindowAverage:
             # both reuse historical same-season values. Track jointly under the
             # legacy ``exclude_seasonal_naive_uid`` flag (the rerank function
@@ -2654,18 +2669,11 @@ class ClassicalForecasts:
                     else:
                         best_by_uid[uid] = dz_pick
 
-                    # Peak-ratio correction is a post-forecast nudge for the
-                    # SN winners only — Theta/AutoETS already model trend
-                    # internally, so applying a multiplicative ratio on top
-                    # would double-count. The correction is conservative
-                    # (clipped to [0.7, 1.4]) so it can't blow up the
-                    # forecast on noisy single-cycle ratios.
-                    if best_by_uid[uid] == 'SeasonalNaive':
-                        ratio = _auto_model_compute_peak_ratio(
-                            g_uid, season_length=int(season_for_models)
-                        )
-                        if ratio is not None and abs(float(ratio) - 1.0) > 1e-3:
-                            peak_ratio_correction_uid[uid] = float(ratio)
+                    # A SeasonalNaive winner is left at last year's level.
+                    # Last year's sales already contain the growth or decline
+                    # up to now; scaling the forecast by the year-over-year
+                    # change of the largest month assumed the same change
+                    # happens again and made the forecast worse on past years.
 
                     if debug:
                         debug_entry: dict[str, Any] = {
@@ -2678,10 +2686,6 @@ class ClassicalForecasts:
                             'n_windows': int(n_windows),
                         }
                         debug_entry.update(dz_info or {})
-                        if uid in peak_ratio_correction_uid:
-                            debug_entry['peak_ratio'] = float(
-                                peak_ratio_correction_uid[uid]
-                            )
                         debug_reason[uid] = debug_entry
                     continue
 
@@ -3176,6 +3180,20 @@ class ClassicalForecasts:
             strong_trend_uid=strong_trend_uid,
         )
 
+        # Last step, after every other rule: the all-history average is not
+        # allowed across a level shift. The next model already scored takes
+        # its place; no new model is added.
+        _auto_model_replace_average_after_level_shift(
+            best_by_uid=best_by_uid,
+            level_shift_uid=level_shift_uid,
+            metric_name=metric_name,
+            wape_scores_map=wape_scores_map,
+            bias_scores_map=bias_scores_map,
+            rmse_scores_map=rmse_scores_map,
+            mae_scores_map=mae_scores_map,
+            metric_scores=metric_scores,
+        )
+
         if debug:
             # Summarise why we ended up with Naive defaults.
             reasons = {}
@@ -3265,37 +3283,6 @@ class ClassicalForecasts:
             for col in ['yhat', 'upper_70', 'upper_90', 'upper_95']:
                 if col in out.columns:
                     out.loc[dead_mask, col] = 0.0
-
-        # Peak-ratio correction: scale SeasonalNaive's lag-12 forecast by the
-        # year-over-year peak ratio for event-seasonal items in the dead zone
-        # where SN won the mini-CV. SN by construction repeats last year's
-        # value; for items with a clear YoY trend on the peak month (e.g.
-        # 35% growth), this nudges the forecast in the trend's direction
-        # without abandoning the seasonal lag pattern. Skip if the uid was
-        # already marked dead.
-        if peak_ratio_correction_uid:
-            for uid, ratio in peak_ratio_correction_uid.items():
-                if uid in dead_sku_uid:
-                    continue
-                mask_uid = out['unique_id'] == uid
-                if not bool(mask_uid.any()):
-                    continue
-                # Only apply when SeasonalNaive is actually the model used
-                # (the mini-CV's pick can be overridden by downstream rerankers
-                # in pathological cases — defensive check).
-                model_used = out.loc[mask_uid, 'model_used'].astype(str).iloc[0]
-                if model_used != 'SeasonalNaive':
-                    continue
-                for col in ['yhat', 'upper_70', 'upper_90', 'upper_95']:
-                    if col in out.columns:
-                        out.loc[mask_uid, col] = (
-                            out.loc[mask_uid, col].astype(float) * float(ratio)
-                        )
-                # Tag the model label so the correction is visible in the
-                # picked-model output.
-                out.loc[mask_uid, 'model_used'] = (
-                    out.loc[mask_uid, 'model_used'].astype(str) + ':peak_ratio'
-                )
 
         # Replace non-finite quantiles with safe fallbacks and enforce nesting.
         for col in ['upper_70', 'upper_90', 'upper_95']:

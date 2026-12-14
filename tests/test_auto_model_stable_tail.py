@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 
 from inventory_algorithm.classical_forecasts import (
+    ClassicalForecasts,
     _auto_model_exclude_seasonal_naive,
     _auto_model_maybe_prefer_level_under_stable_tail,
+    _auto_model_replace_average_after_level_shift,
     _recent_tail_stable_level,
     _seasonal_naive_lag_regime_mismatch,
 )
@@ -169,3 +172,106 @@ def test_seasonal_naive_lag_regime_mismatch_no_fire_when_similar():
     y = np.full(24, 100.0)
     y[-8:] = 95.0
     assert _seasonal_naive_lag_regime_mismatch(y, s, tail_n=8) is False
+
+
+# ---------------------------------------------------------------------------
+# Level shift: the average of the whole history must not be the forecast
+# ---------------------------------------------------------------------------
+
+
+# Sales around 180 a month for 27 months, then a lasting drop to around 75.
+# With the level-shift replacement switched off this series picks
+# HistoricAverage and forecasts 155.8 a month, twice the recent level.
+_DROP_SERIES = [
+    180, 80, 200, 120, 240, 110, 220, 160, 170, 220, 170, 130,
+    170, 90, 210, 240, 200, 100, 280, 170, 180, 200, 270, 240,
+    260, 100, 240, 40, 80, 80, 110, 90, 70, 80, 50, 60,
+]
+
+
+def _history_ending_now(values) -> pd.DataFrame:
+    end = pd.Timestamp.now(tz=None).to_period('M').to_timestamp(how='start')
+    ds = pd.date_range(end=end, periods=len(values), freq='MS')
+    return pd.DataFrame({'item_id': 'shift', 'day': ds, 'actual_sale': np.asarray(values, dtype=float)})
+
+
+def _shift_scores():
+    return {
+        'best_by_uid': {'a': 'HistoricAverage', 'b': 'HistoricAverage', 'c': 'AutoETS', 'd': 'MA12', 'e': 'HistoricAverage'},
+        'level_shift_uid': {'a': True, 'c': True, 'd': True, 'e': True},
+        'metric_name': 'wape_bias',
+        'wape_scores_map': {
+            # a: the average won a tie against AutoETS. Same-month-last-year scored
+            # better but stays out, and no 6-month average is added.
+            'a': {'HistoricAverage': 0.50, 'AutoETS': 0.51, 'SeasonalNaive': 0.30},
+            'b': {'HistoricAverage': 0.20, 'AutoETS': 0.40},
+            'c': {'AutoETS': 0.20, 'HistoricAverage': 0.50},
+            'd': {'MA12': 0.20, 'HistoricAverage': 0.50},
+            # e: nothing else was scored, so the average stays.
+            'e': {'HistoricAverage': 0.40},
+        },
+        'bias_scores_map': {
+            'a': {'HistoricAverage': 0.0, 'AutoETS': 0.0, 'SeasonalNaive': 0.0},
+            'b': {'HistoricAverage': 0.0, 'AutoETS': 0.0},
+            'c': {'AutoETS': 0.0, 'HistoricAverage': 0.0},
+            'd': {'MA12': 0.0, 'HistoricAverage': 0.0},
+            'e': {'HistoricAverage': 0.0},
+        },
+        'rmse_scores_map': {},
+        'mae_scores_map': {},
+        'metric_scores': {},
+    }
+
+
+def test_replace_average_after_level_shift_keeps_the_next_model_scored():
+    args = _shift_scores()
+    _auto_model_replace_average_after_level_shift(**args)
+    # Same-month-last-year stays out. Nothing is replaced by a 6-month average.
+    assert args['best_by_uid'] == {
+        'a': 'AutoETS',
+        'b': 'HistoricAverage',
+        'c': 'AutoETS',
+        'd': 'MA12',
+        'e': 'HistoricAverage',
+    }
+
+
+def test_forecast_after_level_drop_follows_the_recent_level():
+    """A lasting drop nine months ago: the forecast sits on the new level, not between old and new."""
+    hist = _history_ending_now(_DROP_SERIES)
+    forecaster = ClassicalForecasts(mode='local', local_model='auto_model', season_length=12, freq='M')
+    out = forecaster.auto_model_forecast_panel(hist, h=12, metric='wape_bias', n_windows=1)
+
+    assert out['model_used'].iloc[0] != 'HistoricAverage'
+    recent = float(np.mean(_DROP_SERIES[-6:]))
+    assert abs(float(out['yhat'].mean()) / recent - 1.0) < 0.25
+    # The upper lines stay above the forecast: variation is not zero.
+    assert float(out['upper_95'].mean()) > float(out['yhat'].mean())
+
+
+def test_level_shift_rule_does_not_flatten_a_seasonal_item():
+    """Quiet months far below last year, summer peaks unchanged.
+
+    The shift signal fires on the quiet months. A 6-month average would
+    forecast that quiet level all year and wipe the peaks out. The forecast
+    keeps the peaks.
+    """
+    year = [40, 40, 40, 40, 40, 200, 400, 400, 200, 40, 40, 40]
+    dropped = [40, 40, 40, 40, 40, 200, 400, 400, 200, 10, 10, 10]
+    hist = _history_ending_now(year + dropped + [10, 10, 10, 10, 10])
+    forecaster = ClassicalForecasts(mode='local', local_model='auto_model', season_length=12, freq='M')
+    out = forecaster.auto_model_forecast_panel(hist, h=12, metric='wape_bias', n_windows=1)
+
+    assert out['model_used'].iloc[0] != 'MA6'
+    assert float(out['yhat'].max()) > 300.0
+
+
+def test_steady_item_keeps_the_average_of_the_whole_history():
+    """No shift: the same item without the drop is forecast at its long-run level."""
+    steady = _DROP_SERIES[:27] + _DROP_SERIES[:9]
+    hist = _history_ending_now(steady)
+    forecaster = ClassicalForecasts(mode='local', local_model='auto_model', season_length=12, freq='M')
+    out = forecaster.auto_model_forecast_panel(hist, h=12, metric='wape_bias', n_windows=1)
+
+    whole = float(np.mean(steady))
+    assert abs(float(out['yhat'].mean()) / whole - 1.0) < 0.15
