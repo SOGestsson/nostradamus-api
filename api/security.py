@@ -4,10 +4,11 @@ Applied as a router-level dependency in `api/v1/__init__.py`, so every `/api/v1`
 endpoint is covered without each route opting in. `/` and `/health` live on the
 app itself and stay public for container health checks.
 
-Local classical forecasts and LightGBM stay **public** when no partner keys are
-configured (`API_KEYS` unset). Once `API_KEYS` is set, those routes require
-`X-Api-Key` matching `API_KEY` (internal) or a partner entry. LightGPT,
-simulation, and the rest of `/api/v1` always require a valid key when `API_KEY` is set.
+Local classical forecasts, LightGBM, and the inventory simulation stay public
+when no partner keys are configured (`API_KEYS` unset). Once `API_KEYS` is set,
+those routes require `X-Api-Key` matching `API_KEY` (internal) or a partner entry.
+LightGPT is not mounted. The rest of `/api/v1` always requires a valid key when
+`API_KEY` is set.
 
 Environment:
   API_KEY  — internal systems (Fagrihvammur / pipeline gateway). Client id ``internal``.
@@ -38,6 +39,7 @@ LOCAL_FORECAST_PATHS = frozenset({
 LOCAL_FORECAST_PREFIXES = (
     "/api/v1/forecast/jobs/",
     "/api/v1/lightgbm/",
+    "/api/v1/simulation/",
 )
 
 

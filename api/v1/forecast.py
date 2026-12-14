@@ -28,7 +28,6 @@ from api.daily_forecast_utils import monthly_to_daily
 from api.item_ids import normalize_item_id
 from inventory_algorithm.classical_forecasts import (
     ClassicalForecasts,
-    _auto_model_compute_peak_ratio,
     _ma_window_from_alias,
 )
 from inventory_algorithm.easter import (
@@ -211,16 +210,14 @@ _SELECTED_MODEL_KEYS = {
 }
 
 
-def _forecast_chosen_model(forecaster: ClassicalForecasts, hist: pd.DataFrame, model_label: str, h: int, ratio_hist: pd.DataFrame):
+def _forecast_chosen_model(forecaster: ClassicalForecasts, hist: pd.DataFrame, model_label: str, h: int):
     """Forecast one series with the model chosen on its real sales.
 
-    ``hist`` is the Easter-stripped series. ``ratio_hist`` is the real series,
-    used only when the choice included the peak-ratio correction.
+    ``hist`` is the Easter-stripped series.
     """
 
     label = str(model_label or "")
     base = label.split(":")[0]
-    use_peak = "peak_ratio" in label
     ma_window = _ma_window_from_alias(base)
     saved = forecaster.local_model
     try:
@@ -239,12 +236,6 @@ def _forecast_chosen_model(forecaster: ClassicalForecasts, hist: pd.DataFrame, m
         forecaster.local_model = saved
     yhat = fcst["yhat"].to_numpy(dtype=float)
     uppers = {key: fcst[key].to_numpy(dtype=float) for key in ("upper_70", "upper_90", "upper_95")}
-    if use_peak:
-        ratio_frame = ratio_hist.rename(columns={"day": "ds", "actual_sale": "y"})[["ds", "y"]]
-        ratio = _auto_model_compute_peak_ratio(ratio_frame, season_length=int(forecaster.season_length or 12))
-        if ratio:
-            yhat = yhat * float(ratio)
-            uppers = {key: values * float(ratio) for key, values in uppers.items()}
     yhat = yhat.clip(min=0.0)
     uppers = {key: values.clip(min=0.0) for key, values in uppers.items()}
     return yhat, uppers, [pd.to_datetime(d) for d in fcst["ds"]], label
@@ -269,7 +260,6 @@ def _refit_easter_items(forecaster: ClassicalForecasts, df_fit: pd.DataFrame, df
                 hist,
                 str(result.get("model_used") or ""),
                 h,
-                df_full.loc[df_full["item_id"].map(_clean_id) == item_id],
             )
         except Exception as exc:
             print(f"  ✗ Item {item_id}: Easter refit failed ({exc}); base forecast cleared before Easter placement")
@@ -284,6 +274,12 @@ def _refit_easter_items(forecaster: ClassicalForecasts, df_fit: pd.DataFrame, df
             result[key] = values.tolist()
         print(f"  ✓ Item {item_id}: Easter refit -> {label}")
     return results
+
+
+def _reject_timegpt(request: ForecastRequest) -> None:
+    """TimeGPT called Nixtla. Forecasts here are local, or LightGBM on its own routes."""
+    if str(getattr(request, "mode", "") or "").strip().lower() == "timegpt":
+        raise HTTPException(status_code=400, detail="TimeGPT is not used. Forecasts run locally, or with LightGBM.")
 
 
 @router.post("/generate")
@@ -405,6 +401,7 @@ def generate_forecast(request: ForecastRequest):
     """
     try:
         print(f"Starting forecast generation with mode: {request.mode}")
+        _reject_timegpt(request)
 
         # Safety: auto_model is StatsForecast-only; disallow accidental TimeGPT mode.
         if request.local_model in ('auto_model', 'automodel') and request.mode != 'local':
@@ -619,6 +616,7 @@ def generate_forecast_daily(
     """
     try:
         # This endpoint is only intended for monthly input.
+        _reject_timegpt(request)
         if (request.freq or "").strip().upper() not in ("M", "MS", "ME"):
             raise HTTPException(status_code=400, detail="generate_daily requires monthly input: freq must be one of 'M', 'MS', 'ME'")
 
@@ -741,6 +739,7 @@ async def generate_forecast_async(request: ForecastRequest):
     """
     try:
         print(f"Starting async forecast generation with mode: {request.mode}")
+        _reject_timegpt(request)
 
         # Safety: auto_model is StatsForecast-only; disallow accidental TimeGPT mode.
         if request.local_model in ('auto_model', 'automodel') and request.mode != 'local':
@@ -1183,6 +1182,7 @@ def calculate_leadtime_quantile(request: ForecastRequest):
     """
     try:
         print(f"Starting lead-time quantile calculation")
+        _reject_timegpt(request)
         
         # Convert input data to DataFrame
         df_his = pd.DataFrame(request.sim_input_his)

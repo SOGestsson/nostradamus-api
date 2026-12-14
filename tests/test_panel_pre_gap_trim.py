@@ -219,5 +219,5 @@ def test_year_gap_summer_seasonal_item_recovers_seasonal_pick():
     # 1349 — that's our bright-line threshold).
     assert yhat_jul > 1500.0, (
         f"Jul forecast collapsed despite gap-trim: {yhat_jul} (pick={pick}); "
-        f"expected ~3920 from SN+peak_ratio"
+        f"expected ~3920 from SeasonalNaive"
     )

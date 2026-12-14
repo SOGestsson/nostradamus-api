@@ -1,4 +1,4 @@
-"""Local classical and LightGBM forecasts stay public; Nixtla/simulation fail closed."""
+"""Local forecasts and inventory simulation stay public; Nixtla routes fail closed."""
 
 from types import SimpleNamespace
 
@@ -36,6 +36,12 @@ def _reset_missing_key_log():
         "/api/v1/lightgbm/diagnostics",
         "/api/v1/lightgbm/jobs/abc-123",
         "/api/v1/lightgbm/jobs/abc-123/",
+        "/api/v1/simulation/simulate",
+        "/api/v1/simulation/histo_buy",
+        "/api/v1/simulation/histo_lead",
+        "/api/v1/simulation/sim_prep",
+        "/api/v1/simulation/multi-sim",
+        "/api/v1/simulation/raw_simulate",
     ],
 )
 def test_local_forecast_paths_are_public_without_api_key(monkeypatch, path):
@@ -46,13 +52,12 @@ def test_local_forecast_paths_are_public_without_api_key(monkeypatch, path):
 @pytest.mark.parametrize(
     "path",
     [
-        "/api/v1/simulation/run",
         "/api/v1/forecast/webhook/dlq",
         "/api/v1/lightgpt/generate",
         "/api/v1/lightgpt/batch",
     ],
 )
-def test_nixtla_and_simulation_fail_closed_without_api_key(monkeypatch, path):
+def test_nixtla_routes_fail_closed_without_api_key(monkeypatch, path):
     monkeypatch.delenv("API_KEY", raising=False)
     with pytest.raises(HTTPException) as exc:
         security.require_api_key(_req(path), x_api_key=None)
@@ -62,13 +67,13 @@ def test_nixtla_and_simulation_fail_closed_without_api_key(monkeypatch, path):
 
 def test_non_local_path_accepts_matching_key(monkeypatch):
     monkeypatch.setenv("API_KEY", "secret")
-    assert security.require_api_key(_req("/api/v1/simulation/run"), x_api_key="secret") is True
+    assert security.require_api_key(_req("/api/v1/lightgpt/generate"), x_api_key="secret") is True
 
 
 def test_non_local_path_rejects_wrong_key(monkeypatch):
     monkeypatch.setenv("API_KEY", "secret")
     with pytest.raises(HTTPException) as exc:
-        security.require_api_key(_req("/api/v1/simulation/run"), x_api_key="nope")
+        security.require_api_key(_req("/api/v1/lightgpt/generate"), x_api_key="nope")
     assert exc.value.status_code == 401
 
 
