@@ -22,22 +22,12 @@ import time
 from fastapi import APIRouter, HTTPException, Request, Depends, Body
 import logging
 
-from api.models import ForecastRequest, ForecastDailyResponse, ForecastDailyItemResponse
+from api.models import ForecastRequest, ForecastDailyResponse, ForecastDailyItemResponse, SafetyStockRequest
 from api.security import require_api_key
 from api.daily_forecast_utils import monthly_to_daily
 from api.item_ids import normalize_item_id
-from inventory_algorithm.classical_forecasts import (
-    ClassicalForecasts,
-    _ma_window_from_alias,
-)
-from inventory_algorithm.easter import (
-    EasterPlan,
-    _clean_id,
-    apply_easter_to_item_results,
-    clear_unsold_months,
-    positive_months_by_item,
-    prepare_easter_history,
-)
+from inventory_algorithm.classical_forecasts import ClassicalForecasts
+from inventory_algorithm.easter_shift import align_history_to_next_easter, forecast_with_easter_shift
 
 router = APIRouter()
 
@@ -181,99 +171,119 @@ def _easter_item_ids(request: ForecastRequest, freq_req: str) -> list[str]:
     return [str(i).strip() for i in (request.easter_item_ids or []) if str(i).strip()]
 
 
-def _prepare_easter_for_request(
-    df_his: pd.DataFrame, request: ForecastRequest, freq_req: str
-) -> tuple[pd.DataFrame, EasterPlan]:
-    """No-op unless monthly local mode with easter_item_ids set."""
+def _auto_model_options(request: ForecastRequest) -> dict:
+    """The same knobs the forecast and the safety-stock call already share."""
 
-    ids = _easter_item_ids(request, freq_req)
-    if not ids:
-        return df_his, EasterPlan()
-    return prepare_easter_history(
-        df_his, ids, item_col="item_id", date_col="day", sales_col="actual_sale"
+    metric = request.auto_model_metric or 'wape_bias'
+    cv_h_eff = int(request.auto_model_cv_h) if request.auto_model_cv_h is not None else int(min(request.forecast_periods, max(1, int(request.season_length))))
+    cv_h_eff = max(1, cv_h_eff)
+    if request.auto_model_n_windows is None:
+        n_windows = int(max(1, math.ceil(max(1, int(request.season_length)) / float(cv_h_eff))))
+        n_windows = min(n_windows, 24)
+    else:
+        n_windows = int(max(1, request.auto_model_n_windows))
+    return {
+        'metric': metric,
+        'cv_h': request.auto_model_cv_h,
+        'n_windows': n_windows,
+        'lookback_days': request.auto_model_lookback_days,
+        'lookback_periods': request.auto_model_lookback_periods,
+    }
+
+
+def _align_easter_history(df_his: pd.DataFrame, easter_ids, history_end) -> pd.DataFrame:
+    """Line ticked items up on the coming Easter. Everyone else stays as sent."""
+
+    ids = {str(item).strip() for item in (easter_ids or []) if str(item).strip()}
+    if df_his.empty or not ids or not history_end:
+        return df_his
+    key = df_his['item_id'].map(lambda value: str(value).strip())
+    mask = key.isin(ids)
+    if not bool(mask.any()):
+        return df_his
+    aligned = align_history_to_next_easter(
+        df_his.loc[mask, ['item_id', 'day', 'actual_sale']], history_end,
     )
+    return pd.concat([df_his.loc[~mask], aligned], ignore_index=True)
 
 
-_SELECTED_MODEL_KEYS = {
-    "AutoARIMA": "auto_arima",
-    "AutoETS": "auto_ets",
-    "CrostonOptimized": "croston_optimized",
-    "Naive": "naive",
-    "SeasonalNaive": "seasonal_naive",
-    "ADIDA": "adida",
-    "OptimizedTheta": "optimized_theta",
-    "Theta": "theta",
-    "AutoCES": "auto_ces",
-    "HistoricAverage": "historic_average",
-    "WindowAverage": "window_average",
-    "SeasonalWindowAverage": "seasonal_window_average",
-}
-
-
-def _forecast_chosen_model(forecaster: ClassicalForecasts, hist: pd.DataFrame, model_label: str, h: int):
-    """Forecast one series with the model chosen on its real sales.
-
-    ``hist`` is the Easter-stripped series.
-    """
-
-    label = str(model_label or "")
-    base = label.split(":")[0]
-    ma_window = _ma_window_from_alias(base)
-    saved = forecaster.local_model
-    try:
-        if ma_window is not None:
-            from statsforecast.models import WindowAverage
-            fcst = forecaster._local_forecast_path(
-                hist, h, model_instance=WindowAverage(window_size=ma_window, alias=base)
-            )
-        else:
-            key = _SELECTED_MODEL_KEYS.get(base)
-            if key is None:
-                raise ValueError(f"No refit for model {base}")
-            forecaster.local_model = key
-            fcst = forecaster._local_forecast_path(hist, h)
-    finally:
-        forecaster.local_model = saved
-    yhat = fcst["yhat"].to_numpy(dtype=float)
-    uppers = {key: fcst[key].to_numpy(dtype=float) for key in ("upper_70", "upper_90", "upper_95")}
-    yhat = yhat.clip(min=0.0)
-    uppers = {key: values.clip(min=0.0) for key, values in uppers.items()}
-    return yhat, uppers, [pd.to_datetime(d) for d in fcst["ds"]], label
-
-
-def _refit_easter_items(forecaster: ClassicalForecasts, df_fit: pd.DataFrame, df_full: pd.DataFrame, results: list, easter_ids: set[str], h: int) -> list:
-    """Fit each Easter item on the stripped history with the model chosen from real sales."""
-
-    for result in results:
-        if not isinstance(result, dict) or result.get("error"):
-            continue
-        item_id = _clean_id(result.get("item_id"))
-        if item_id not in easter_ids:
-            continue
-        mask = df_fit["item_id"].map(_clean_id) == item_id
-        hist = df_fit.loc[mask]
-        if hist.empty:
-            continue
+def _results_from_panel(panel: pd.DataFrame, id_map: dict, groups: dict) -> list:
+    results = []
+    if panel is None or panel.empty:
+        return results
+    for uid, grp in panel.groupby('unique_id', sort=False):
         try:
-            yhat, uppers, dates, label = _forecast_chosen_model(
-                forecaster,
-                hist,
-                str(result.get("model_used") or ""),
-                h,
-            )
+            original = id_map.get(str(uid), uid)
+            item_id_out = int(original) if isinstance(original, (int, float)) and not isinstance(original, bool) else str(original)
+            grp = grp.sort_values('ds')
+            model_used = str(grp['model_used'].iloc[0])
+            item_result = {
+                'item_id': item_id_out,
+                'forecast': grp['yhat'].to_numpy(dtype=float).tolist(),
+                'forecast_dates': [pd.to_datetime(d).strftime('%Y-%m-%d') for d in grp['ds'].tolist()],
+                'model_used': model_used,
+                'group': groups.get(str(uid)) or None,
+                'periods_forecasted': int(len(grp)),
+            }
+            for key in ('upper_70', 'upper_90', 'upper_95'):
+                if key in grp.columns:
+                    item_result[key] = grp[key].to_numpy(dtype=float).tolist()
+            results.append(item_result)
+            group = item_result['group'] or ''
+            print(f"  ✓ Item {uid}: auto_model -> {group} {model_used}".rstrip())
         except Exception as exc:
-            print(f"  ✗ Item {item_id}: Easter refit failed ({exc}); base forecast cleared before Easter placement")
-            dates = result.get("forecast_dates") or []
-            result["forecast"] = [0.0] * len(dates)
-            continue
-        result["forecast"] = yhat.tolist()
-        result["forecast_dates"] = [d.strftime("%Y-%m-%d") for d in dates]
-        result["model_used"] = label
-        result["periods_forecasted"] = int(len(yhat))
-        for key, values in uppers.items():
-            result[key] = values.tolist()
-        print(f"  ✓ Item {item_id}: Easter refit -> {label}")
+            print(f"  ✗ Item {uid}: {exc}")
+            results.append({
+                'item_id': str(uid),
+                'error': str(exc),
+                'forecast': [],
+                'forecast_dates': [],
+            })
     return results
+
+
+def _auto_model_results(forecaster: ClassicalForecasts, df_his: pd.DataFrame, request: ForecastRequest, freq_req: str) -> list:
+    """Normal items on the history as sent. Ticked Easter items on the moved history."""
+
+    options = _auto_model_options(request)
+    easter_ids = set(_easter_item_ids(request, freq_req))
+    key = df_his['item_id'].map(lambda value: str(value).strip())
+    easter_mask = key.isin(easter_ids)
+    id_map = {str(value): value for value in df_his['item_id'].unique()}
+    panels = []
+    reports = []
+    if bool((~easter_mask).any()):
+        panel = forecaster.auto_model_forecast_panel(
+            df_his.loc[~easter_mask],
+            h=request.forecast_periods,
+            history_end=request.history_end,
+            **options,
+        )
+        panels.append(panel)
+        if forecaster.selection_report is not None:
+            reports.append(forecaster.selection_report.copy())
+    if bool(easter_mask.any()):
+        if not request.history_end:
+            raise ValueError('history_end is required for Easter items')
+        panel = forecast_with_easter_shift(
+            forecaster,
+            df_his.loc[easter_mask],
+            request.forecast_periods,
+            request.history_end,
+            **options,
+        )
+        panels.append(panel)
+        if forecaster.selection_report is not None:
+            reports.append(forecaster.selection_report.copy())
+    forecaster.selection_report = pd.concat(reports, ignore_index=True) if reports else None
+    groups = {}
+    if forecaster.selection_report is not None:
+        groups = {
+            str(row.unique_id): str(row.group)
+            for row in forecaster.selection_report.itertuples(index=False)
+        }
+    panel = pd.concat(panels, ignore_index=True) if panels else pd.DataFrame()
+    return _results_from_panel(panel, id_map, groups)
 
 
 def _reject_timegpt(request: ForecastRequest) -> None:
@@ -337,11 +347,11 @@ def generate_forecast(request: ForecastRequest):
     **auto_model_lookback_periods** (optional): Use only the last N observations per item
     - Example: 24 for last 24 months (monthly series)
 
-    **easter_item_ids** (optional): Item ids that are Easter / paskavara products
-    - Monthly local forecasts only. The model is chosen from the real sales, then
-      fitted with February–April lifted out, so a Christmas season or a trend stays
-      visible. A month the item has never sold is set to zero. The Easter quantity
-      is then placed with Easter−56 through Easter−1. Unmarked items are unchanged.
+    **history_end** (optional): Last closed month, YYYY-MM-01. Forecasts start the month after.
+
+    **easter_item_ids** (optional): Item ids the user has ticked as Easter items
+    - Monthly local forecasts only. Their history is moved onto the coming Easter
+      before the model is chosen. Nothing is added afterwards. Unmarked items are unchanged.
     - Omitted or empty: current AutoModel behaviour, unchanged.
     - Aliases: paskavara_item_ids, easterItemIds
     
@@ -420,11 +430,7 @@ def generate_forecast(request: ForecastRequest):
         df_his['day'] = pd.to_datetime(df_his['day'])
 
         df_his, freq_req = _normalize_and_aggregate_history(df_his, request.freq)
-        df_full = df_his.copy()
-        easter_ids = set(_easter_item_ids(request, freq_req))
-        df_his, easter_plan = _prepare_easter_for_request(df_his, request, freq_req)
-        sold_months = positive_months_by_item(df_full, easter_ids) if easter_ids else {}
-        
+
         # Initialize forecaster
         forecaster = ClassicalForecasts(
             mode=request.mode,
@@ -444,68 +450,7 @@ def generate_forecast(request: ForecastRequest):
 
         # Auto-select best StatsForecast model per item (explicitly not TimeGPT/LightGPT)
         if request.mode == 'local' and request.local_model in ('auto_model', 'automodel'):
-            # IMPORTANT: Do selection at the *requested* frequency/season_length.
-            # The previous monthly-aggregate speed optimisation (season_length=12, freq='M')
-            # was forcing many items into the 'short' bucket and defaulting them to Naive,
-            # even for strongly seasonal daily/weekly series.
-            metric = request.auto_model_metric or 'wape_bias'
-
-            # If the user didn't specify the number of CV windows, default to enough
-            # rolling windows to cover roughly one full season. This avoids a common
-            # failure mode where the last CV window is entirely "off-season" (all zeros)
-            # and Naive wins by predicting 0, even when the series has strong seasonality.
-            cv_h_eff = int(request.auto_model_cv_h) if request.auto_model_cv_h is not None else int(min(request.forecast_periods, max(1, int(request.season_length))))
-            cv_h_eff = max(1, cv_h_eff)
-            if request.auto_model_n_windows is None:
-                n_windows = int(max(1, math.ceil(max(1, int(request.season_length)) / float(cv_h_eff))))
-                n_windows = min(n_windows, 24)
-            else:
-                n_windows = int(max(1, request.auto_model_n_windows))
-
-            panel_fcst = forecaster.auto_model_forecast_panel(
-                df_full if easter_ids else df_his,
-                h=request.forecast_periods,
-                metric=metric,
-                cv_h=request.auto_model_cv_h,
-                n_windows=n_windows,
-                lookback_days=request.auto_model_lookback_days,
-                lookback_periods=request.auto_model_lookback_periods,
-            )
-            id_map = {str(v): v for v in unique_items}
-            for uid, grp in panel_fcst.groupby('unique_id', sort=False):
-                try:
-                    original_item_id = id_map.get(str(uid), uid)
-                    item_id_out = int(original_item_id) if isinstance(original_item_id, (int, float)) else str(original_item_id)
-
-                    grp = grp.sort_values('ds')
-                    model_used = str(grp['model_used'].iloc[0])
-                    item_result = {
-                        'item_id': item_id_out,
-                        'forecast': grp['yhat'].to_numpy(dtype=float).tolist(),
-                        'forecast_dates': [pd.to_datetime(d).strftime('%Y-%m-%d') for d in grp['ds'].tolist()],
-                        'model_used': model_used,
-                        'periods_forecasted': int(len(grp))
-                    }
-                    if 'upper_70' in grp.columns:
-                        item_result['upper_70'] = grp['upper_70'].to_numpy(dtype=float).tolist()
-                    if 'upper_90' in grp.columns:
-                        item_result['upper_90'] = grp['upper_90'].to_numpy(dtype=float).tolist()
-                    if 'upper_95' in grp.columns:
-                        item_result['upper_95'] = grp['upper_95'].to_numpy(dtype=float).tolist()
-                    results.append(item_result)
-                    print(f"  ✓ Item {uid}: auto_model -> {model_used}")
-                except Exception as e:
-                    print(f"  ✗ Item {uid}: {str(e)}")
-                    results.append({
-                        'item_id': str(uid),
-                        'error': str(e),
-                        'forecast': [],
-                        'forecast_dates': []
-                    })
-            if easter_ids:
-                results = _refit_easter_items(
-                    forecaster, df_his, df_full, results, easter_ids, request.forecast_periods
-                )
+            results = _auto_model_results(forecaster, df_his, request, freq_req)
         else:
             for item_id in unique_items:
                 try:
@@ -552,22 +497,17 @@ def generate_forecast(request: ForecastRequest):
         
         print(f"Forecast generation completed: {len(results)} items processed")
 
-        results = clear_unsold_months(results, sold_months)
-        results = apply_easter_to_item_results(results, easter_plan)
-        
-        return {
+        return _json_value({
             'forecasts': results,
             'total_items': len(unique_items),
             'mode': request.mode,
             'model': request.local_model if request.mode == 'local' else 'timegpt',
             'periods': request.forecast_periods,
             'frequency': freq_req
-        }
+        })
             
     except Exception as e:
-        error_details = traceback.format_exc()
-        print(f"Full error traceback:\n{error_details}")
-        raise HTTPException(status_code=500, detail=f"Forecast error: {str(e)}")
+        raise HTTPException(status_code=500, detail=_failure_detail(e, "Forecast error")) from e
 
 
 @router.post("/generate_daily", response_model=ForecastDailyResponse)
@@ -725,9 +665,7 @@ def generate_forecast_daily(
     except HTTPException:
         raise
     except Exception as e:
-        error_details = traceback.format_exc()
-        print(f"Full error traceback:\n{error_details}")
-        raise HTTPException(status_code=500, detail=f"Forecast error: {str(e)}")
+        raise HTTPException(status_code=500, detail=_failure_detail(e, "Forecast error")) from e
 
 
 @router.post("/generate_async")
@@ -755,10 +693,6 @@ async def generate_forecast_async(request: ForecastRequest):
         df_his['day'] = pd.to_datetime(df_his['day'])
 
         df_his, freq_req = _normalize_and_aggregate_history(df_his, request.freq)
-        df_full = df_his.copy()
-        easter_ids = set(_easter_item_ids(request, freq_req))
-        df_his, easter_plan = _prepare_easter_for_request(df_his, request, freq_req)
-        sold_months = positive_months_by_item(df_full, easter_ids) if easter_ids else {}
 
         forecaster = ClassicalForecasts(
             mode=request.mode,
@@ -777,57 +711,7 @@ async def generate_forecast_async(request: ForecastRequest):
         print(f"Generating async forecasts for {len(unique_items)} items")
 
         if request.mode == 'local' and request.local_model in ('auto_model', 'automodel'):
-            metric = request.auto_model_metric or 'wape_bias'
-
-            cv_h_eff = int(request.auto_model_cv_h) if request.auto_model_cv_h is not None else int(min(request.forecast_periods, max(1, int(request.season_length))))
-            cv_h_eff = max(1, cv_h_eff)
-            if request.auto_model_n_windows is None:
-                n_windows = int(max(1, math.ceil(max(1, int(request.season_length)) / float(cv_h_eff))))
-                n_windows = min(n_windows, 24)
-            else:
-                n_windows = int(max(1, request.auto_model_n_windows))
-
-            panel_fcst = await asyncio.to_thread(
-                forecaster.auto_model_forecast_panel,
-                df_full if easter_ids else df_his,
-                request.forecast_periods,
-                metric,
-                request.auto_model_cv_h,
-                n_windows,
-                request.auto_model_lookback_days,
-                request.auto_model_lookback_periods,
-            )
-            id_map = {str(v): v for v in unique_items}
-            for uid, grp in panel_fcst.groupby('unique_id', sort=False):
-                try:
-                    original_item_id = id_map.get(str(uid), uid)
-                    item_id_out = int(original_item_id) if isinstance(original_item_id, (int, float)) else str(original_item_id)
-
-                    grp = grp.sort_values('ds')
-                    model_used = str(grp['model_used'].iloc[0])
-                    item_result = {
-                        'item_id': item_id_out,
-                        'forecast': grp['yhat'].to_numpy(dtype=float).tolist(),
-                        'forecast_dates': [pd.to_datetime(d).strftime('%Y-%m-%d') for d in grp['ds'].tolist()],
-                        'model_used': model_used,
-                        'periods_forecasted': int(len(grp))
-                    }
-                    if 'upper_70' in grp.columns:
-                        item_result['upper_70'] = grp['upper_70'].to_numpy(dtype=float).tolist()
-                    if 'upper_90' in grp.columns:
-                        item_result['upper_90'] = grp['upper_90'].to_numpy(dtype=float).tolist()
-                    if 'upper_95' in grp.columns:
-                        item_result['upper_95'] = grp['upper_95'].to_numpy(dtype=float).tolist()
-                    results.append(item_result)
-                    print(f"  ✓ Item {uid}: async auto_model -> {model_used}")
-                except Exception as e:
-                    print(f"  ✗ Item {uid}: {str(e)}")
-                    results.append({
-                        'item_id': str(uid),
-                        'error': str(e),
-                        'forecast': [],
-                        'forecast_dates': []
-                    })
+            results = await asyncio.to_thread(_auto_model_results, forecaster, df_his, request, freq_req)
         else:
             for item_id in unique_items:
                 try:
@@ -874,26 +758,17 @@ async def generate_forecast_async(request: ForecastRequest):
 
         print(f"Async forecast generation completed: {len(results)} items processed")
 
-        if easter_ids and request.mode == 'local' and request.local_model in ('auto_model', 'automodel'):
-            results = await asyncio.to_thread(
-                _refit_easter_items, forecaster, df_his, df_full, results, easter_ids, request.forecast_periods
-            )
-        results = clear_unsold_months(results, sold_months)
-        results = apply_easter_to_item_results(results, easter_plan)
-
-        return {
+        return _json_value({
             'forecasts': results,
             'total_items': len(unique_items),
             'mode': request.mode,
             'model': request.local_model if request.mode == 'local' else 'timegpt',
             'periods': request.forecast_periods,
             'frequency': freq_req
-        }
+        })
 
     except Exception as e:
-        error_details = traceback.format_exc()
-        print(f"Full async error traceback:\n{error_details}")
-        raise HTTPException(status_code=500, detail=f"Async forecast error: {str(e)}")
+        raise HTTPException(status_code=500, detail=_failure_detail(e, "Forecast error")) from e
 
 
 @router.post("/generate_job")
@@ -1249,3 +1124,104 @@ def calculate_leadtime_quantile(request: ForecastRequest):
         error_details = traceback.format_exc()
         print(f"Full error traceback:\n{error_details}")
         raise HTTPException(status_code=500, detail=f"Quantile calculation error: {str(e)}")
+
+
+def _json_value(value):
+    """JSON cannot carry NaN or NumPy numbers. Empty stays null, not 0."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return {str(key): _json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(item) for item in value]
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return int(value)
+    try:
+        import numpy as np
+        if isinstance(value, np.ndarray):
+            return [_json_value(item) for item in value.tolist()]
+        if isinstance(value, np.integer):
+            return int(value)
+        if isinstance(value, np.floating):
+            number = float(value)
+            if math.isnan(number) or math.isinf(number):
+                return None
+            return number
+    except Exception:
+        pass
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return None
+        return value
+    if hasattr(value, 'isoformat'):
+        try:
+            return value.isoformat()[:10]
+        except Exception:
+            return str(value)
+    return value
+
+
+def _json_records(frame: pd.DataFrame) -> list[dict]:
+    """Turn a safety-stock frame into JSON rows. Empty values stay null, not 0."""
+    if frame is None or frame.empty:
+        return []
+    return [_json_value(record) for record in frame.to_dict(orient='records')]
+
+
+def _failure_detail(exc: Exception, label: str) -> str:
+    """Log the full traceback and return a short sentence for the screen."""
+    logger.exception("%s failed", label)
+    print(traceback.format_exc())
+    text = str(exc).strip() or type(exc).__name__
+    return f"{label}: {text[:300]}"
+
+
+@router.post("/safety_stock")
+def calculate_safety_stock(request: SafetyStockRequest):
+    """Safety stock from the chosen forecast's test errors. One place, used by the app."""
+    try:
+        _reject_timegpt(request)
+        df_his = pd.DataFrame(request.sim_input_his)
+        if df_his.empty:
+            return {'now': [], 'monthly': []}
+        df_his['day'] = pd.to_datetime(df_his['day'])
+        df_his, freq_req = _normalize_and_aggregate_history(df_his, request.freq)
+        df_his = _align_easter_history(df_his, request.easter_item_ids, request.history_end)
+        metric = request.auto_model_metric or 'wape_bias'
+        cv_h_eff = int(request.auto_model_cv_h) if request.auto_model_cv_h is not None else int(min(request.forecast_periods, max(1, int(request.season_length))))
+        cv_h_eff = max(1, cv_h_eff)
+        if request.auto_model_n_windows is None:
+            n_windows = int(max(1, math.ceil(max(1, int(request.season_length)) / float(cv_h_eff))))
+            n_windows = min(n_windows, 24)
+        else:
+            n_windows = int(max(1, request.auto_model_n_windows))
+        forecaster = ClassicalForecasts(
+            mode=request.mode,
+            local_model=request.local_model,
+            season_length=request.season_length,
+            freq=freq_req,
+        )
+        final = pd.DataFrame(request.final_forecast) if request.final_forecast else None
+        now, monthly = forecaster.safety_stock(
+            df_his,
+            request.days,
+            request.service_level,
+            start_date=request.start_date,
+            history_end=request.history_end,
+            final_forecast=final,
+            h=request.forecast_periods,
+            metric=metric,
+            cv_h=request.auto_model_cv_h,
+            n_windows=n_windows,
+            lookback_days=request.auto_model_lookback_days,
+            lookback_periods=request.auto_model_lookback_periods,
+        )
+        return _json_value({'now': _json_records(now), 'monthly': _json_records(monthly)})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=_failure_detail(exc, "Safety stock error")) from exc

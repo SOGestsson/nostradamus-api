@@ -302,6 +302,142 @@ def _pick_model_wape_bias_penalty(
     return str(pre_pick)
 
 
+# ---------------------------------------------------------------------------
+# SeasonalAverage: the standard monthly model for items with 18+ months of sales
+# ---------------------------------------------------------------------------
+SEASONAL_AVERAGE = 'SeasonalAverage'
+SEASONAL_AVERAGE_MIN_MONTHS = 18
+
+
+def _seasonal_average(y: np.ndarray, season: int = 12) -> tuple[np.ndarray, Optional[float]]:
+    """(next ``season`` periods, agreement between the two years).
+
+    Level: average of the last year. Season: average of the last two years'
+    pattern, used only as far as the two years agree (correlation r, weighted
+    2r/(1+r), the reliability of an average of two). No agreement gives a flat
+    forecast; full agreement gives the full season. A month without sales in both
+    years stays at zero.
+
+    Months before the first sale are unknown, not zero: the years are compared
+    on the months both have. Agreement is None under 1.5 years of sales, and the
+    forecast is then flat.
+    """
+    y = np.nan_to_num(np.asarray(y, dtype=float))
+    sold = np.flatnonzero(y > 0.0)
+    if len(sold) == 0:
+        return np.zeros(season), None
+    y = y[sold[0]:]
+    last = y[-season:]
+    level = float(last.mean())
+    if len(y) < season + season // 2:
+        return np.full(season, max(level, 0.0)), None
+    if level <= 0.0:
+        return np.zeros(season), 0.0
+    before = y[-2 * season:-season]
+    prev = np.full(season, np.nan)
+    prev[season - len(before):] = before
+    both = np.isfinite(prev)
+    shape = last / level
+    agreement = 0.0
+    if last[both].sum() > 0.0 and prev[both].sum() > 0.0:
+        prev_shape = prev / prev[both].sum() * shape[both].sum()
+        if shape[both].std() > 0.0 and prev_shape[both].std() > 0.0:
+            agreement = max(0.0, float(np.corrcoef(shape[both], prev_shape[both])[0, 1]))
+        shape = np.where(both, (shape + np.nan_to_num(prev_shape)) / 2.0, shape)
+    weight = 2.0 * agreement / (1.0 + agreement)
+    out = np.maximum(level * (1.0 + weight * (shape - 1.0)), 0.0)
+    # Closed months: nothing sold in either year, so nothing is expected.
+    closed = both & (last <= 0.0) & (np.nan_to_num(prev) <= 0.0)
+    if closed.any() and out[~closed].sum() > 0.0:
+        total = out.sum()
+        out[closed] = 0.0
+        out *= total / out.sum()
+    return out, agreement
+
+
+def _seasonal_average_model(season_length: int) -> object:
+    """StatsForecast model for :func:`_seasonal_average` (built lazily)."""
+    from statsforecast.models import SeasonalNaive
+
+    class SeasonalAverage(SeasonalNaive):
+        def __init__(self, season_length: int, alias: str = SEASONAL_AVERAGE, prediction_intervals=None):
+            super().__init__(season_length=season_length, alias=alias, prediction_intervals=prediction_intervals)
+
+        def fit(self, y, X=None):
+            self.model_ = {'mean': _seasonal_average(y, self.season_length)[0]}
+            self._store_cs(y=np.asarray(y, dtype=float), X=X)
+            return self
+
+        def predict(self, h, X=None, level=None):
+            res = {'mean': np.resize(self.model_['mean'], h)}
+            if level is None:
+                return res
+            return self._add_predict_conformal_intervals(res, sorted(level))
+
+        def forecast(self, y, h, X=None, X_future=None, level=None, fitted=False):
+            res = {'mean': np.resize(_seasonal_average(y, self.season_length)[0], h)}
+            if level is None:
+                return res
+            return self._add_conformal_intervals(fcst=res, y=np.asarray(y, dtype=float), X=X, level=sorted(level))
+
+    return SeasonalAverage(season_length=season_length)
+
+
+# Simple rules first: the history decides which few models are tried, all of them
+# fast. AutoARIMA and AutoETS are left out on purpose: they take over 95% of the
+# calculation time and did not improve the choice.
+_MODELS_BY_GROUP: dict[str, tuple[str, ...]] = {
+    'season': ('AutoCES', 'SeasonalNaive'),
+    'trend': ('DynamicOptimizedTheta', 'Theta', 'AutoCES'),
+    'neither': ('MA6', 'HistoricAverage', 'DynamicOptimizedTheta'),
+}
+
+
+def _history_group(y: np.ndarray, *, season: int = 12) -> str:
+    """'season', 'trend' or 'neither', from the sales since the first sale.
+
+    Season: after a straight line is taken out, the last two years follow the
+    same pattern (correlation 0.5 or more). Trend: no season, and sales rise or
+    fall steadily (correlation with time 0.6 or more).
+    """
+    y = np.nan_to_num(np.asarray(y, dtype=float))
+    n = len(y)
+    if n < 3 or float(y.std()) <= 1e-9:
+        return 'neither'
+    t = np.arange(n, dtype=float)
+    if n >= 2 * season:
+        rest = y - np.polyval(np.polyfit(t, y, 1), t)
+        now, before = rest[-season:], rest[-2 * season:-season]
+        small = 1e-6 * max(float(np.abs(y).mean()), 1e-9)
+        if now.std() > small and before.std() > small and float(np.corrcoef(now, before)[0, 1]) >= 0.5:
+            return 'season'
+    return 'trend' if abs(float(np.corrcoef(t, y)[0, 1])) >= 0.6 else 'neither'
+
+
+_COMPETITION_MONTHS = 6    # length of each test
+_COMPETITION_TESTS = 7     # forecasts made one month apart: the last 12 months
+_COMPETITION_MIN_TRAIN = 14
+
+
+def _choose_model(errors: pd.DataFrame) -> str:
+    """Choose from test errors: one row per test, one column per model.
+
+    The model with the lowest average error replaces SeasonalAverage when its
+    lead is larger than the lead itself varies between the tests (one standard
+    deviation). A smaller lead is chance: on real items the winner of one half
+    year won the next in one case of five.
+    """
+    errors = errors.dropna(axis=1)
+    if SEASONAL_AVERAGE not in errors.columns or len(errors) < 4:
+        return SEASONAL_AVERAGE
+    best = str(errors.mean().idxmin())
+    if best == SEASONAL_AVERAGE:
+        return best
+    lead = errors[SEASONAL_AVERAGE] - errors[best]
+    rounding = 1e-6 * float(errors[SEASONAL_AVERAGE].abs().mean()) + 1e-9
+    return best if float(lead.mean()) > float(lead.std(ddof=1)) + rounding else SEASONAL_AVERAGE
+
+
 # Default window sizes for the lag/level model factories. Centralized so CV-time
 # minimum-observation gating and forecast-time factories use the same numbers.
 SWA_WINDOW_SIZE: int = 3  # SeasonalWindowAverage: average last N same-season values.
@@ -1088,6 +1224,13 @@ def _build_candidate_model_factories(season_length: int) -> list[tuple[str, Call
     # MA family: always registered under all windows so the forecast-time lookup
     # finds a factory for any MA{k} alias, even if CV only selects a subset.
     specs.extend(_build_ma_factories(list(MA_ALL_WINDOWS)))
+    specs.append((SEASONAL_AVERAGE, lambda: _seasonal_average_model(season_length)))
+    from statsforecast.models import AutoCES, DynamicOptimizedTheta
+    specs.append(('AutoCES', lambda: AutoCES(season_length=season_length, alias='AutoCES')))
+    specs.append((
+        'DynamicOptimizedTheta',
+        lambda: DynamicOptimizedTheta(season_length=season_length, alias='DynamicOptimizedTheta'),
+    ))
     return specs
 
 
@@ -1246,7 +1389,7 @@ def _trim_panel_pre_gap(df: pd.DataFrame, freq: str, *, gap_threshold_months: in
     drop it. The post-gap block is what reflects current demand. Items
     without large gaps are returned unchanged.
 
-    Concrete example (production item Kjoris_1/106501):
+    Concrete example (a seasonal production item):
       raw rows span Jan 2022 – May 2026 with all of 2023 missing → 12-month
       zero block after regularization. Trimming leaves Jan 2024 – May 2026
       (29 months), which the dead-zone gate then routes to the seasonal-
@@ -1354,6 +1497,27 @@ def _regularize_panel_time_index(df: pd.DataFrame, freq: str) -> pd.DataFrame:
         gg['y'] = gg['y'].fillna(0.0)
         out_parts.append(gg.loc[:, ['unique_id', 'ds', 'y']])
     out = pd.concat(out_parts, ignore_index=True)
+    return out.sort_values(['unique_id', 'ds']).reset_index(drop=True)
+
+
+def _align_panel_to_history_end(df: pd.DataFrame, freq: str, history_end) -> pd.DataFrame:
+    """End every series in the same month: ``history_end``, the last closed month.
+
+    Months after an item's last sale become zeros, so every forecast starts in
+    the month after ``history_end``. Rows later than ``history_end`` (an
+    unfinished current month) are left out; an item with nothing before it is
+    dropped. Monthly data only.
+    """
+    if canonical_forecaster_freq(freq) != 'MS':
+        raise ValueError('history_end is only supported for monthly data')
+    end = pd.Timestamp(history_end).to_period('M').to_timestamp(how='start')
+    df = df[df['ds'] <= end]
+    if df.empty:
+        return df
+    last = df.groupby('unique_id')['ds'].max()
+    short = last[last < end].index
+    pad = pd.DataFrame({'unique_id': short, 'ds': end, 'y': 0.0})
+    out = pd.concat([df, pad], ignore_index=True) if len(pad) else df
     return out.sort_values(['unique_id', 'ds']).reset_index(drop=True)
 
 
@@ -1707,7 +1871,7 @@ def _auto_model_event_seasonal_dead_zone_select(
     # win CV on a 6-month holdout (mostly off-season months) but their
     # 12-step forecast collapses to a near-flat extrapolation that
     # completely misses the next peak. Concrete failure observed on real
-    # production items 103402/103403 (28 months, leading zeros): Theta's
+    # production items (28 months, leading zeros): Theta's
     # CV WAPE 0.501 beat SN 0.556 by 11%, but Theta's Jul forecast was
     # 19.6 vs SN's ~350 — an order-of-magnitude undershoot.
     #
@@ -2042,6 +2206,28 @@ def _auto_model_maybe_prefer_level_under_stable_tail(
                 )
 
 
+FLOOR_SUFFIX = ':floor'
+
+
+def _apply_recent_level_floor(out: pd.DataFrame, uid: str, tail_mean: float) -> bool:
+    """Lift a collapsed forecast to the recent level. Returns True when applied."""
+    floor_ratio = 0.15
+    floor_min_tail = 5.0
+    tm = float(tail_mean)
+    if tm < floor_min_tail:
+        return False
+    mask_uid = out['unique_id'] == uid
+    if float(out.loc[mask_uid, 'yhat'].median()) >= floor_ratio * tm:
+        return False
+    gap = tm * 0.5
+    out.loc[mask_uid, 'yhat'] = tm
+    out.loc[mask_uid, 'model_used'] = out.loc[mask_uid, 'model_used'].astype(str) + FLOOR_SUFFIX
+    out.loc[mask_uid, 'upper_70'] = tm + 0.4 * gap
+    out.loc[mask_uid, 'upper_90'] = tm + 0.8 * gap
+    out.loc[mask_uid, 'upper_95'] = tm + gap
+    return True
+
+
 def _rerank_pick_excluding_lag_family(
     *,
     uid: str,
@@ -2115,6 +2301,305 @@ def _rerank_pick_excluding_lag_family(
     best_by_uid[uid] = str(min(ms.items(), key=lambda kv: kv[1])[0])
 
 
+# ---------------------------------------------------------------------------
+# Safety stock and upper limits from AutoModel test errors
+#
+# Error = actual - forecast, month by month, from the cross-validation of the
+# model that was chosen for the item. Never actual - average: a season or a
+# trend the model predicts is not uncertainty and gives no safety stock.
+# This is the only place safety stock is calculated. Graph and export read it.
+# ---------------------------------------------------------------------------
+DAYS_PER_MONTH = 365.25 / 12.0
+DEFAULT_SERVICE_LEVEL = 0.95
+
+# One test window: (actuals, forecasts), consecutive months.
+TestWindow = tuple[np.ndarray, np.ndarray]
+
+
+def _service_level_fraction(level: float) -> float:
+    """Accept 0.95 or 95; return 0.95."""
+    v = float(level)
+    if v > 1.0:
+        v /= 100.0
+    if not 0.5 <= v < 1.0:
+        raise ValueError(f'service_level must be between 50% and 100%, got {level}')
+    return v
+
+
+def _error_month_scale(yhat: np.ndarray, power: float, ref: float) -> np.ndarray:
+    """Relative size of the error in a month with forecast ``yhat``."""
+    level = np.maximum(np.asarray(yhat, dtype=float), 0.02 * max(float(ref), 1e-9))
+    return (level / max(float(ref), 1e-9)) ** float(power)
+
+
+def _fit_error_power(windows: list[TestWindow], ref: float) -> float:
+    """How the error follows the forecast: 1 = in proportion, 0 = same every month.
+
+    Picks whichever of 0, 0.5 and 1 makes the item's own test errors most likely.
+    The worst tenth of the months (at least one) is left out of the choice: a
+    single missing month would otherwise make a seasonal item look as if its
+    error were the same all year. 0 is not possible for an item with quiet months
+    (no sales and no forecast): its error is clearly not the same all year.
+    """
+    y = np.concatenate([w[0] for w in windows])
+    f = np.concatenate([w[1] for w in windows])
+    active = (y > 0.0) | (f > 0.0)
+    quiet = int(np.sum(~active))
+    powers = (0.5, 1.0) if quiet >= max(2, 0.15 * len(y)) else (0.5, 1.0, 0.0)
+    y, f = y[active], f[active]
+    if len(y) < 4:
+        return 0.5
+    keep = len(y) - max(1, len(y) // 10)
+    best, best_ll = 0.5, -np.inf
+    for power in powers:
+        s = _error_month_scale(f, power, ref)
+        order = np.argsort(((y - f) / s) ** 2)[:keep]
+        var = float(np.mean(((y[order] - f[order]) / s[order]) ** 2))
+        if var <= 1e-18:
+            return power
+        ll = -0.5 * keep * np.log(var) - float(np.sum(np.log(s[order])))
+        # 0.5 comes first and is only left on clear evidence.
+        if ll > best_ll + (1.0 if np.isfinite(best_ll) else 0.0):
+            best, best_ll = power, ll
+    return best
+
+
+def _error_sigma(windows: list[TestWindow], power: float, ref: float, months: int) -> float:
+    """Error size per unit of month scale, for totals over ``months`` months.
+
+    Errors are summed over every run of ``months`` consecutive test months, so
+    errors that repeat in the same direction count in full instead of being
+    assumed to cancel out.
+    """
+    num = den = 0.0
+    for y, f in windows:
+        k = max(1, min(int(months), len(y)))
+        one = np.ones(k)
+        err = np.convolve(y - f, one, mode='valid')
+        var = np.convolve(_error_month_scale(f, power, ref) ** 2, one, mode='valid')
+        num += float(np.sum(err ** 2))
+        den += float(np.sum(var))
+    return float(np.sqrt(num / den)) if den > 0 else 0.0
+
+
+def _period_months(
+    month_starts: pd.DatetimeIndex, start: pd.Timestamp, days: float,
+) -> list[tuple[int, float]]:
+    """Forecast months touched by ``days`` days from ``start``: (row, share of month).
+
+    Past the end of the forecast the same month of the previous forecast year is
+    used, or the last forecast month when the forecast is under a year.
+    """
+    first = month_starts[0]
+    if start < first:
+        raise ValueError(f'the period starts {start.date()}, before the forecast starts {first.date()}')
+    out: list[tuple[int, float]] = []
+    day, left, n = pd.Timestamp(start).normalize(), float(days), len(month_starts)
+    while left > 1e-9:
+        row = (day.year - first.year) * 12 + day.month - first.month
+        while row >= n:
+            row = row - 12 if n >= 12 else n - 1
+        used = min(left, float(day.days_in_month - day.day + 1))
+        out.append((row, used / day.days_in_month))
+        left -= used
+        day = (day + pd.offsets.MonthBegin(1)).normalize()
+    return out
+
+
+def _normalize_supply(supply: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
+    """Check days and service level; index by item.
+
+    Columns: ``item_id`` (or ``unique_id``), ``days`` (or ``lead_time_days`` and
+    optionally ``coverage_days``), and optionally ``service_level`` (0.95 or 95;
+    empty means ``DEFAULT_SERVICE_LEVEL``). An item without days gets no safety stock.
+    """
+    if supply is None:
+        return None
+    d = supply.rename(columns={'item_id': 'unique_id'}).copy()
+    if 'days' not in d.columns and 'lead_time_days' in d.columns:
+        coverage = pd.to_numeric(d['coverage_days']).fillna(0.0) if 'coverage_days' in d.columns else 0.0
+        lead = pd.to_numeric(d['lead_time_days'])
+        if (lead < 0).any() or np.any(np.asarray(coverage) < 0):
+            raise ValueError('lead_time_days and coverage_days cannot be negative')
+        d['days'] = lead + coverage
+    if not {'unique_id', 'days'}.issubset(d.columns):
+        raise ValueError("supply needs the columns 'item_id' and 'days'")
+    d['unique_id'] = d['unique_id'].astype(str)
+    if d['unique_id'].duplicated().any():
+        raise ValueError('supply has more than one row for an item')
+    d['days'] = pd.to_numeric(d['days'])
+    if (d['days'] < 0).any():
+        raise ValueError('days cannot be negative')
+    if 'service_level' not in d.columns:
+        d['service_level'] = DEFAULT_SERVICE_LEVEL
+    levels = pd.to_numeric(d['service_level']).fillna(DEFAULT_SERVICE_LEVEL)
+    d['service_level'] = [_service_level_fraction(v) for v in levels]
+    return d.set_index('unique_id')[['days', 'service_level']]
+
+
+_TOP_TWO_SHARE = (0.96, 0.90, 0.84, 0.78, 0.64, 0.55, 0.43, 0.35)
+
+
+def _test_error_check(windows: list[TestWindow], power: float, ref: float) -> str:
+    """Name what makes the test errors doubtful, or '' when nothing does."""
+    y = np.concatenate([w[0] for w in windows])
+    f = np.concatenate([w[1] for w in windows])
+    active = (y > 0.0) | (f > 0.0)
+    if len(y) < 12 or int(active.sum()) < 6:
+        return 'few_tests'
+    # Month scale without very small values: 5 sold where 0 was expected is not
+    # a large error on an item that sells hundreds in season.
+    scale = np.maximum(_error_month_scale(f, power, ref), _error_month_scale(np.array([0.25 * ref]), power, ref))
+    err = ((y - f) / scale)[active] ** 2
+    total = float(err.sum())
+    if np.sqrt(total / len(err)) < 0.05 * ref:
+        return ''
+    # Share that the two largest of n ordinary errors seldom exceed.
+    normal_share = float(np.interp(len(err), [6, 8, 10, 12, 18, 24, 36, 48], _TOP_TWO_SHARE)) + 0.04
+    if float(np.sort(err)[-2:].sum()) > normal_share * total:
+        return 'large_error'
+    if float(err[-6:].mean()) < 0.25 * float(err.mean()):
+        return 'level_change'
+    return ''
+
+
+def _attach_test_error_columns(
+    out: pd.DataFrame,
+    *,
+    test_errors: dict[str, list[TestWindow]],
+    y_hist_by_uid: dict[str, np.ndarray],
+    dead_uids: set[str],
+    supply: Optional[pd.DataFrame],
+    update_limits: bool,
+    period_errors: Optional[dict[str, list[TestWindow]]] = None,
+    start_date: Optional[pd.Timestamp] = None,
+    final_forecast: Optional[dict[tuple[str, pd.Timestamp], float]] = None,
+) -> pd.DataFrame:
+    """Add safety stock (and, if asked, replace upper limits) from test errors.
+
+    ``safety_stock`` on a row is what is needed for the ``days`` days that begin
+    on the 1st of that month, so it follows the season of the forecast.
+    ``safety_stock_now`` is the same for the days that begin on ``start_date``;
+    it has one value per item, repeated on every row.
+    ``period_forecast`` is the forecast over the same days as ``safety_stock``.
+    ``safety_stock_source``:
+      test_errors - from the chosen model's cross-validation
+      history     - too little history to test; spread of the last 12 months
+      inactive    - no sales for two years; 0
+      no_days     - no days given for the item; empty, not 0
+    ``safety_stock_check``: why a planner should look at the number, or ''.
+      large_error     - one or two months are most of the error (one-off
+                        order, stockout, returns or wrong data)
+      level_change    - sales moved to a new level, and the tests still hold the
+                        errors from the change, so this is likely too high
+      few_tests       - under 12 test months, or under 6 of them with any demand
+      no_test         - not tested, see source 'history'
+    """
+    from scipy.stats import t as student_t
+
+    out = out.copy()
+    if supply is not None:
+        out['safety_stock'] = np.nan
+        out['safety_stock_now'] = np.nan
+        out['period_forecast'] = np.nan
+        out['safety_stock_source'] = 'no_days'
+        out['safety_stock_check'] = ''
+    for uid, idx in out.groupby('unique_id', sort=False).groups.items():
+        uid = str(uid)
+        row = supply.loc[uid] if supply is not None and uid in supply.index else None
+        if row is not None and not np.isfinite(float(row['days'])):
+            row = None
+        if uid in dead_uids:
+            if row is not None:
+                out.loc[idx, ['safety_stock', 'safety_stock_now', 'period_forecast']] = 0.0
+                out.loc[idx, 'safety_stock_source'] = 'inactive'
+            continue
+        path = out.loc[idx, 'yhat'].to_numpy(dtype=float)
+        y_hist = np.maximum(np.nan_to_num(np.asarray(y_hist_by_uid[uid], dtype=float)), 0.0)
+        windows = test_errors.get(uid) or []
+        # The floor replaced the model's forecast, so its errors do not apply.
+        floored = str(out.loc[idx[0], 'model_used']).endswith(FLOOR_SUFFIX)
+        n_err = sum(len(w[0]) for w in windows)
+        if n_err >= 6 and not floored:
+            source = 'test_errors'
+            ref = float(np.mean(np.concatenate([w[1] for w in windows])))
+            if ref <= 0.0:
+                ref = max(float(np.mean(path)), float(np.mean(y_hist)), 1e-9)
+            power = _fit_error_power(windows, ref)
+            dof = max(3, n_err - 1)
+        else:
+            source = 'history'
+            recent = np.trim_zeros(y_hist, 'f')[-12:]
+            ref = max(float(np.mean(path)), 1e-9)
+            power, dof = 0.0, max(3, len(recent) - 1)
+            if len(recent) >= 3:
+                spread = float(np.std(recent, ddof=1))
+            else:
+                spread = 0.5 * float(np.mean(recent)) if len(recent) else 0.0
+            windows = []
+
+        def sigma(months: int) -> float:
+            return _error_sigma(windows, power, ref, months) if windows else spread
+
+        if row is not None:
+            days = float(row['days'])
+            months = max(1, int(round(days / DAYS_PER_MONTH)))
+            starts = pd.DatetimeIndex(out.loc[idx, 'ds'])
+            # What goes out is the planner's final quantity where one is given.
+            final = path.copy()
+            if final_forecast:
+                final = np.array([final_forecast.get((uid, d), p) for d, p in zip(starts, path)], dtype=float)
+            p_windows = (period_errors or {}).get(uid) if source == 'test_errors' else None
+            if p_windows:
+                # Forecasts made one month apart, each tested on exactly this period.
+                period_sigma = _error_sigma(p_windows, power, ref, months)
+                period_dof = max(3, len(p_windows) - 1)
+            else:
+                period_sigma, period_dof = sigma(months), dof
+            factor = float(student_t.ppf(float(row['service_level']), period_dof))
+            month_scale = _error_month_scale(final, power, ref)
+
+            def need(start: pd.Timestamp) -> tuple[float, float]:
+                parts = _period_months(starts, start, days)
+                variance = sum(share * float(month_scale[r]) ** 2 for r, share in parts)
+                return float(factor * period_sigma * np.sqrt(variance)), float(sum(share * final[r] for r, share in parts))
+
+            rows = [need(d) for d in starts]
+            out.loc[idx, 'safety_stock'] = [r[0] for r in rows]
+            out.loc[idx, 'period_forecast'] = [r[1] for r in rows]
+            out.loc[idx, 'safety_stock_now'] = need(start_date if start_date is not None else starts[0])[0]
+            out.loc[idx, 'safety_stock_source'] = source
+            if source == 'history':
+                check = 'no_test'
+            elif _seasonal_naive_lag_regime_mismatch(y_hist, 12):
+                check = 'level_change'
+            else:
+                check = _test_error_check(windows, power, ref)
+            out.loc[idx, 'safety_stock_check'] = check
+        # Spiky items keep their event-month limits: those ask whether the month
+        # sells at all, which an average error cannot answer.
+        if update_limits and source == 'test_errors' and not _is_spiky_intermittent(y_hist):
+            month_error = sigma(1) * _error_month_scale(path, power, ref)
+            for level in _UPPER_LEVELS:
+                col = f'upper_{int(round(level * 100))}'
+                out.loc[idx, col] = path + float(student_t.ppf(level, dof)) * month_error
+    return out
+
+
+def _test_windows_from_cv(g: pd.DataFrame, model_name: str) -> list[TestWindow]:
+    """Split one item's cross-validation rows into test windows."""
+    windows: list[TestWindow] = []
+    for _cutoff, w in g.groupby('cutoff', sort=True):
+        w = w.sort_values('ds')
+        y = w['y'].to_numpy(dtype=float)
+        # Forecasts are clipped at zero when used, so test them that way too.
+        f = np.maximum(w[model_name].to_numpy(dtype=float), 0.0)
+        ok = np.isfinite(y) & np.isfinite(f)
+        if ok.any():
+            windows.append((y[ok], f[ok]))
+    return windows
+
+
 class ClassicalForecasts:
     """
     Local StatsForecast models (AutoARIMA/ETS/Croston/ADIDA and the auto model).
@@ -2142,6 +2627,7 @@ class ClassicalForecasts:
         self.freq = canonical_forecaster_freq(freq)
         self._client = None
         self.local_model = local_model
+        self.selection_report: Optional[pd.DataFrame] = None
         self.season_length = season_length
 
         if self.mode == 'timegpt':
@@ -2205,6 +2691,10 @@ class ClassicalForecasts:
         df['unique_id'] = 'item'
         df['ds'] = pd.to_datetime(df['ds'])
         df = _normalize_monthly_ds_to_period_anchor(df, str(self.freq))
+        if canonical_forecaster_freq(str(self.freq)) in ('MS', 'D'):
+            # Months without sales are often missing from the input. Without
+            # zeros in their place the seasonal lag points at the wrong month.
+            df = _regularize_panel_time_index(df, freq=str(self.freq))
 
         # Initialize model with appropriate parameters
         seasonal_models = ['auto_arima', 'auto_ets', 'seasonal_naive', 'theta', 'optimized_theta', 'auto_ces']
@@ -2316,10 +2806,28 @@ class ClassicalForecasts:
         lookback_days: Optional[int] = None,
         lookback_periods: Optional[int] = None,
         bias_threshold_pct: float = float('inf'),
+        history_end: Optional[Any] = None,
+        supply: Optional[pd.DataFrame] = None,
+        limits_from_test_errors: bool = False,
+        start_date: Optional[Any] = None,
+        final_forecast: Optional[pd.DataFrame] = None,
+        use_seasonal_average: bool = True,
     ) -> pd.DataFrame:
         """Select best StatsForecast model per series and forecast.
 
         Returns DataFrame with columns: ['unique_id', 'ds', 'yhat', 'model_used', 'upper_70', 'upper_90', 'upper_95'].
+
+        history_end: last closed month. Every item's forecast then starts the
+            month after. None keeps each item starting after its own last row.
+        supply, start_date, final_forecast: see :meth:`safety_stock`. Adds the
+            safety stock columns of :func:`_attach_test_error_columns`.
+        limits_from_test_errors: calculate upper_70/90/95 from the same test
+            errors as the safety stock.
+        use_seasonal_average: monthly items with 18+ months since the first sale
+            are grouped as season, trend or neither, and a few fast models
+            compete with SeasonalAverage, see :func:`_choose_model`. Why each
+            model was chosen is in ``self.selection_report``. False gives the earlier
+            selection for all items.
         """
         from statsforecast import StatsForecast
         from utilsforecast.evaluation import evaluate
@@ -2348,6 +2856,24 @@ class ClassicalForecasts:
 
         if df.empty:
             raise ValueError('Empty history after lookback filter')
+
+        if history_end is not None:
+            df = _align_panel_to_history_end(df, str(self.freq), history_end)
+            if df.empty:
+                raise ValueError('No history up to history_end')
+
+        supply_df = _normalize_supply(supply)
+        use_test_errors = supply_df is not None or bool(limits_from_test_errors)
+        # {uid: {model: [(actuals, forecasts) per test window]}}
+        test_errors: dict[str, dict[str, list[TestWindow]]] = {}
+
+        # Months before the first sale are unknown, not zero. Left in, they pull
+        # averages down and hide the season of an item first sold mid-year.
+        if bool(use_seasonal_average) and canonical_forecaster_freq(str(self.freq)) == 'MS':
+            df = df.sort_values(['unique_id', 'ds'])
+            sold = df['y'].fillna(0.0).gt(0.0).groupby(df['unique_id']).cumsum().gt(0)
+            never_sold = ~df['unique_id'].isin(df.loc[sold, 'unique_id'])
+            df = df[sold | never_sold].reset_index(drop=True)
 
         # Ensure each series has a complete time index for the requested frequency.
         # This dramatically reduces model failures in StatsForecast CV and prevents
@@ -2413,6 +2939,7 @@ class ClassicalForecasts:
         exclude_seasonal_naive_uid: dict[str, bool] = {}
         level_shift_uid: dict[str, bool] = {}
         dead_sku_uid: set[str] = set()
+        competing_uid: list[str] = []
 
         def _looks_event_seasonal(g: pd.DataFrame, season_length: int) -> bool:
             """Heuristic: demand volume mostly concentrated in 1-2 calendar months each year.
@@ -2509,6 +3036,13 @@ class ClassicalForecasts:
                 y_eff = y_full
                 ds_eff = g_uid['ds']
 
+            # Group by simple rules, then a short competition, see _compete. None
+            # of the rules further down apply to these items.
+            if bool(use_seasonal_average) and is_monthly and len(y_eff) >= SEASONAL_AVERAGE_MIN_MONTHS:
+                best_by_uid[uid] = SEASONAL_AVERAGE
+                competing_uid.append(uid)
+                continue
+
             # Sparse-noise items: rarely sold, no trend, no recurring calendar
             # month. CV on these tends to pick spurious ETS / seasonal patterns
             # (or Croston-family models that collapse to ~0). Short-circuit to
@@ -2593,7 +3127,7 @@ class ClassicalForecasts:
             # ``'smooth'`` bucket (n_eff < 24 due to leading zeros). That
             # bucket's pool doesn't include SeasonalNaive at all, so an
             # event-seasonal SKU with first sale ~6 months in (e.g. summer-
-            # only Kjörís) would silently get AutoETS-flat. This gate uses
+            # only ice cream) would silently get AutoETS-flat. This gate uses
             # ``n_obs`` (full regularized panel) rather than ``n_eff`` so
             # leading zeros don't disqualify it — SN forecasts the requested
             # horizon h<=12 by lagging into real data, not the leading zeros.
@@ -2609,7 +3143,7 @@ class ClassicalForecasts:
             #         seasonal humps (e.g. ice-cream summer season Apr-Sep
             #         peaking in Jul) where no single month exceeds 45% of
             #         volume share but the year-over-year shape repeats.
-            #         Verified on production items 103401-103403, 104318:
+            #         Verified on production items:
             #         top1=0.25-0.34 (fail strict) but lag-12 corr passes.
             #     Using OR rather than AND: both detectors are conservative
             #     in their own way (concentration threshold vs correlation
@@ -2648,8 +3182,7 @@ class ClassicalForecasts:
                 #       season_length=forecast_periods=12). With a single
                 #       12-month holdout, leading-zero alignment can poison
                 #       SN's lag-12 baseline and Naive wins by predicting a
-                #       flat last value. Verified on production items
-                #       103401-103403, 104318: n_obs=28, n_windows=1 →
+                #       flat last value. Verified on production items: n_obs=28, n_windows=1 →
                 #       _sn_filter_gate=26 misses them; without the dead-zone
                 #       upper bound, the gate skips and SN never gets a fair
                 #       comparison. The mini-CV uses smaller cv_h + multiple
@@ -2987,6 +3520,12 @@ class ClassicalForecasts:
             head_room = max(0, (min_n_bucket - bucket_cv_h) // max(1, bucket_cv_h))
             bucket_n_windows = int(min(4, max(int(n_windows), head_room)))
             bucket_n_windows = max(1, bucket_n_windows)
+            if is_monthly and bucket == 'seasonal':
+                # Every training window needs two full years. With one year no
+                # model can learn the season, SeasonalNaive is filtered out by
+                # its minimum length, and the flat average wins by default.
+                max_windows = (min_n_bucket - 2 * int(season_for_models) - 2) // bucket_cv_h
+                bucket_n_windows = max(1, min(bucket_n_windows, int(max_windows)))
 
             # Determine max n_obs in bucket to decide if AutoARIMA is allowed.
             max_n = int(counts.loc[uids].max())
@@ -3040,6 +3579,8 @@ class ClassicalForecasts:
                             ]
                             if pairs:
                                 cv_excess_by_uid_model[str(uid)][model_name] = pairs
+                            if use_test_errors:
+                                test_errors.setdefault(str(uid), {})[model_name] = _test_windows_from_cv(g, model_name)
 
                     if metric_name == 'robust':
                         from utilsforecast.losses import rmse, mae
@@ -3212,6 +3753,8 @@ class ClassicalForecasts:
             metric_scores=metric_scores,
         )
 
+        best_by_uid.update(self._compete(df, competing_uid, int(season_for_models)))
+
         if debug:
             # Summarise why we ended up with Naive defaults.
             reasons = {}
@@ -3260,7 +3803,10 @@ class ClassicalForecasts:
             uids = by_model.get(model_name)
             if not uids:
                 continue
-            sf_one = StatsForecast(models=[factory()], freq=self.freq, n_jobs=1)
+            sf_one = StatsForecast(
+                models=[factory()], freq=self.freq, n_jobs=1,
+                fallback_model=_seasonal_average_model(12) if model_name == 'AutoCES' else None,
+            )
             subset = df[df['unique_id'].isin(uids)]
             try:
                 fcst = _statsforecast_forecast_with_conformal(sf_one, subset, h)
@@ -3316,25 +3862,260 @@ class ClassicalForecasts:
         # Post-forecast sanity floor: uses a looser stability criterion
         # (max_cv=0.70) than the level-prefer reranking (0.55). The floor only
         # needs a rough demand level, so we accept noisier tails here.
-        floor_ratio = 0.15
-        floor_min_tail = 5.0
         for uid in out['unique_id'].unique():
-            if not floor_eligible_uid.get(uid, False):
-                continue
-            tm = float(floor_eligible_mean_uid.get(uid, 0.0))
-            if tm < floor_min_tail:
-                continue
-            mask_uid = out['unique_id'] == uid
-            med = float(out.loc[mask_uid, 'yhat'].median())
-            if med < floor_ratio * tm:
-                out.loc[mask_uid, 'yhat'] = tm
-                out.loc[mask_uid, 'model_used'] = out.loc[mask_uid, 'model_used'].astype(str) + ':floor'
-                gap = tm * 0.5
-                out.loc[mask_uid, 'upper_70'] = tm + 0.4 * gap
-                out.loc[mask_uid, 'upper_90'] = tm + 0.8 * gap
-                out.loc[mask_uid, 'upper_95'] = tm + gap
+            if floor_eligible_uid.get(uid, False):
+                _apply_recent_level_floor(out, uid, float(floor_eligible_mean_uid.get(uid, 0.0)))
 
-        return out.sort_values(['unique_id', 'ds']).reset_index(drop=True)
+        if not use_test_errors:
+            return out.sort_values(['unique_id', 'ds']).reset_index(drop=True)
+
+        out = out.sort_values(['unique_id', 'ds']).reset_index(drop=True)
+        self._fill_missing_test_errors(
+            df, best_by_uid, test_errors, skip=dead_sku_uid,
+            h=h, season_length=int(season_for_models), factories=dict(all_model_specs),
+        )
+        period_errors = self._test_errors_over_period(
+            df, best_by_uid, test_errors, supply_df, skip=dead_sku_uid, factories=dict(all_model_specs),
+        )
+        final_map = None
+        if final_forecast is not None:
+            ff = final_forecast.rename(columns={'item_id': 'unique_id', 'day': 'ds', 'qty': 'yhat'})
+            ff_ds = pd.to_datetime(ff['ds']).dt.to_period('M').dt.to_timestamp(how='start')
+            ff_qty = pd.to_numeric(ff['yhat']).clip(lower=0.0)
+            final_map = {
+                (str(u), d): float(q) for u, d, q in zip(ff['unique_id'], ff_ds, ff_qty) if np.isfinite(q)
+            }
+        return _attach_test_error_columns(
+            out,
+            period_errors=period_errors,
+            start_date=None if start_date is None else pd.Timestamp(start_date).normalize(),
+            final_forecast=final_map,
+            test_errors={u: test_errors.get(u, {}).get(m, []) for u, m in best_by_uid.items()},
+            y_hist_by_uid=y_hist_by_uid,
+            dead_uids=dead_sku_uid,
+            supply=supply_df,
+            update_limits=bool(limits_from_test_errors),
+        )
+
+    def _compete(self, df: pd.DataFrame, uids: list[str], season_length: int) -> dict[str, str]:
+        """Choose a model per item on forecasts made one month apart.
+
+        Only the models of the item's group are tried, see _MODELS_BY_GROUP.
+        ``self.selection_report`` keeps, per item: group, model, number of
+        tests, and the average test error of the model and of SeasonalAverage.
+        """
+        from statsforecast import StatsForecast
+
+        wanted = set(uids)
+        histories = {
+            str(u): g['y'].to_numpy(dtype=float) for u, g in df.groupby('unique_id', sort=False) if str(u) in wanted
+        }
+        group_of = {u: _history_group(y, season=season_length) for u, y in histories.items()}
+        tests_of = {
+            u: max(0, min(_COMPETITION_TESTS, len(y) - _COMPETITION_MIN_TRAIN - _COMPETITION_MONTHS + 1))
+            for u, y in histories.items()
+        }
+        jobs: dict[tuple[str, int], list[str]] = {}
+        for u in histories:
+            if tests_of[u] >= 4:
+                for model in (SEASONAL_AVERAGE, *_MODELS_BY_GROUP[group_of[u]]):
+                    jobs.setdefault((model, tests_of[u]), []).append(u)
+        factories = dict(_build_candidate_model_factories(season_length))
+        errors: dict[str, dict[str, pd.Series]] = {}
+        for (model, n_tests), batch_uids in jobs.items():
+            panel = df[df['unique_id'].isin(batch_uids)]
+            for batch in (batch_uids, *([u] for u in batch_uids)):
+                todo = [u for u in batch if model not in errors.get(u, {})]
+                if not todo:
+                    break
+                try:
+                    cv = StatsForecast(models=[factories[model]()], freq=self.freq, n_jobs=1).cross_validation(
+                        df=panel[panel['unique_id'].isin(todo)], h=_COMPETITION_MONTHS, step_size=1, n_windows=n_tests,
+                    )
+                except Exception:
+                    continue  # then one item at a time; a failing model does not compete
+                miss = (cv['y'] - cv[model].clip(lower=0.0)).abs()
+                per_test = miss.groupby([cv['unique_id'], cv['cutoff']]).apply(lambda v: v.mean(skipna=False))
+                for u in todo:
+                    errors.setdefault(u, {})[model] = per_test.loc[u]
+        chosen: dict[str, str] = {}
+        rows = []
+        for u in histories:
+            e = pd.DataFrame(errors.get(u, {}))
+            chosen[u] = _choose_model(e) if len(e) else SEASONAL_AVERAGE
+            rows.append({
+                'unique_id': u, 'group': group_of[u], 'model': chosen[u], 'tests': len(e),
+                'test_error': float(e[chosen[u]].mean()) if chosen[u] in e else np.nan,
+                'test_error_seasonal_average': float(e[SEASONAL_AVERAGE].mean()) if SEASONAL_AVERAGE in e else np.nan,
+            })
+        self.selection_report = pd.DataFrame(rows)
+        return chosen
+
+    def _fill_missing_test_errors(
+        self,
+        df: pd.DataFrame,
+        best_by_uid: dict[str, str],
+        test_errors: dict[str, dict[str, list[TestWindow]]],
+        *,
+        skip: set[str],
+        h: int,
+        season_length: int,
+        factories: dict[str, Callable[[], object]],
+    ) -> None:
+        """Test the chosen model on items that were given one without a test.
+
+        Short histories and the seasonal 24-47 month group get their model from
+        rules or a separate small test, so no errors were kept for them.
+        """
+        from statsforecast import StatsForecast
+
+        sizes = df.groupby('unique_id').size()
+        groups: dict[tuple[str, int, int], list[str]] = {}
+        for uid, model in best_by_uid.items():
+            if uid in skip or test_errors.get(uid, {}).get(model):
+                continue
+            lag = model in _LAG_FAMILY_MODELS
+            min_train = season_length * (SWA_WINDOW_SIZE if model == 'SeasonalWindowAverage' else 1) if lag else 6
+            if model == SEASONAL_AVERAGE:
+                # With less than this it has no season yet and its errors would
+                # describe another, flat, model.
+                min_train = SEASONAL_AVERAGE_MIN_MONTHS if int(sizes[uid]) >= SEASONAL_AVERAGE_MIN_MONTHS + 3 else season_length
+            spare = int(sizes[uid]) - min_train
+            test_h = min(6, int(h), spare)
+            if test_h >= 1:
+                # Cheap model: use more of the history for the tests.
+                most = 6 if model == SEASONAL_AVERAGE else 3
+                groups.setdefault((model, test_h, min(most, spare // test_h)), []).append(uid)
+        for (model, test_h, n_win), uids in groups.items():
+            # One item at a time if the group fails, so one bad series does not
+            # cost the others their test.
+            for batch in (uids, *([u] for u in uids)):
+                todo = [u for u in batch if not test_errors.get(u, {}).get(model)]
+                if not todo:
+                    continue
+                try:
+                    cv = StatsForecast(models=[factories[model]()], freq=self.freq, n_jobs=1).cross_validation(
+                        df=df[df['unique_id'].isin(todo)], h=test_h, step_size=test_h, n_windows=n_win,
+                    )
+                except Exception:
+                    continue  # reported as safety_stock_source = 'history'
+                for uid, g in cv.groupby('unique_id', sort=False):
+                    test_errors.setdefault(str(uid), {})[model] = _test_windows_from_cv(g, model)
+
+    def _test_errors_over_period(
+        self,
+        df: pd.DataFrame,
+        best_by_uid: dict[str, str],
+        test_errors: dict[str, dict[str, list[TestWindow]]],
+        supply: Optional[pd.DataFrame],
+        *,
+        skip: set[str],
+        factories: dict[str, Callable[[], object]],
+    ) -> dict[str, list[TestWindow]]:
+        """Test the chosen model on exactly the safety stock period.
+
+        Up to 12 forecasts made one month apart, each compared with the sales of
+        the months right after it. Only where it helps: under 24 test months, or
+        a period over 3 months. Elsewhere the normal test gives the same answer
+        and this one is slow.
+        """
+        from statsforecast import StatsForecast
+
+        if supply is None:
+            return {}
+        sizes = df.groupby('unique_id').size()
+        groups: dict[tuple[str, int, int], list[str]] = {}
+        for uid, model in best_by_uid.items():
+            if uid in skip or uid not in supply.index or not np.isfinite(float(supply.loc[uid, 'days'])):
+                continue
+            months = max(1, int(round(float(supply.loc[uid, 'days']) / DAYS_PER_MONTH)))
+            tested = sum(len(w[0]) for w in test_errors.get(uid, {}).get(model, []))
+            if tested >= 24 and months <= 3:
+                continue
+            n = int(sizes[uid])
+            min_train = min(24, n // 2)
+            if model == SEASONAL_AVERAGE:
+                # It has no season before this; testing it earlier would count
+                # the season as uncertainty.
+                min_train = max(min_train, SEASONAL_AVERAGE_MIN_MONTHS)
+            n_win = min(12, n - months - min_train + 1)
+            # Fewer than 4 overlapping tests say less than the normal test.
+            if n_win >= 4:
+                groups.setdefault((model, months, n_win), []).append(uid)
+        out: dict[str, list[TestWindow]] = {}
+        for (model, months, n_win), uids in groups.items():
+            try:
+                cv = StatsForecast(models=[factories[model]()], freq=self.freq, n_jobs=1).cross_validation(
+                    df=df[df['unique_id'].isin(uids)], h=months, step_size=1, n_windows=n_win,
+                )
+            except Exception:
+                continue  # the normal test errors are used instead
+            for uid, g in cv.groupby('unique_id', sort=False):
+                out[str(uid)] = _test_windows_from_cv(g, model)
+        return out
+
+    def safety_stock(
+        self,
+        hist: pd.DataFrame,
+        days: Any,
+        service_level: Any = None,
+        *,
+        start_date: Optional[Any] = None,
+        history_end: Optional[Any] = None,
+        final_forecast: Optional[pd.DataFrame] = None,
+        h: int = 12,
+        metric: str = 'robust',
+        **panel_args: Any,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Safety stock needed over the next ``days`` days, from AutoModel test errors.
+
+        days: length of the period, normally lead time + coverage.
+        service_level: chance of not running out during the period, 0.95 or 95.
+            Empty means 95%.
+            Both are one number for all items, or {item_id: number} to set them
+            per item. An item without days gets an empty value and
+            safety_stock_source 'no_days'.
+        start_date: first day of the period. Default: the day the forecast starts.
+        history_end: last closed month, see :meth:`auto_model_forecast_panel`.
+        final_forecast: the planner's quantities (item_id, ds, qty), monthly.
+            The error size then follows these instead of the AutoModel forecast.
+        metric and other arguments: pass the same as for the forecast itself, or
+            another model may be chosen.
+
+        Returns (now, monthly):
+          now: one row per item. 'safety_stock' is the value to export, for the
+            days from 'period_start'. Give start_date = today: without it the
+            period starts with the forecast, which can be months back.
+          monthly: one row per item and month, for the graph. 'safety_stock' and
+            'period_forecast' cover the ``days`` days from ``period_start`` to
+            ``period_end``, not the calendar month.
+        """
+        ids = hist['item_id' if 'item_id' in hist.columns else 'unique_id'].astype(str).unique()
+
+        def per_item(value: Any) -> list[float]:
+            if isinstance(value, (dict, pd.Series)):
+                lookup = {str(k): v for k, v in value.items()}
+                return [lookup.get(u, np.nan) for u in ids]
+            return [value] * len(ids)
+
+        supply = pd.DataFrame({
+            'unique_id': ids, 'days': per_item(days), 'service_level': per_item(service_level),
+        })
+        panel = self.auto_model_forecast_panel(
+            hist, h, metric=metric, supply=supply, start_date=start_date,
+            history_end=history_end, final_forecast=final_forecast, **panel_args,
+        )
+        panel = panel.merge(_normalize_supply(supply).reset_index(), on='unique_id', how='left')
+        info = ['days', 'service_level', 'safety_stock_source', 'safety_stock_check', 'model_used']
+        now = panel.drop_duplicates('unique_id')[['unique_id', 'safety_stock_now', *info]]
+        now = now.rename(columns={'safety_stock_now': 'safety_stock'}).reset_index(drop=True)
+        first_day = panel.groupby('unique_id')['ds'].min().reindex(now['unique_id']).to_numpy()
+        now.insert(1, 'period_start', first_day if start_date is None else pd.Timestamp(start_date).normalize())
+        monthly = panel[['unique_id', 'ds', 'yhat', 'safety_stock', 'period_forecast', *info]].copy()
+        monthly.insert(2, 'period_start', monthly['ds'])
+        last = np.ceil(monthly['days']).clip(lower=1) - 1
+        monthly.insert(3, 'period_end', monthly['ds'] + pd.to_timedelta(last, unit='D'))
+        return now, monthly
 
     def auto_model_forecast_single(
         self,
@@ -3398,8 +4179,13 @@ class ClassicalForecasts:
         factories = {name: factory for name, factory in _build_candidate_model_factories(int(self.season_length))}
 
         by_model: dict[str, list[str]] = {}
+        floor_uids: list[str] = []
         for uid in df['unique_id'].unique().tolist():
-            model_name = model_by_uid.get(str(uid), 'Naive')
+            model_name = str(model_by_uid.get(str(uid), 'Naive'))
+            if model_name.endswith(FLOOR_SUFFIX):
+                # 'HistoricAverage:floor' = HistoricAverage + the recent-level floor.
+                model_name = model_name[: -len(FLOOR_SUFFIX)]
+                floor_uids.append(str(uid))
             by_model.setdefault(model_name, []).append(str(uid))
 
         historical_excess_by_uid: dict[str, dict[str, float]] = {}
@@ -3420,7 +4206,10 @@ class ClassicalForecasts:
                 # Unknown model name -> safe fallback
                 factory = factories.get('Naive')
                 model_name = 'Naive'
-            sf_one = StatsForecast(models=[factory()], freq=self.freq, n_jobs=1)
+            sf_one = StatsForecast(
+                models=[factory()], freq=self.freq, n_jobs=1,
+                fallback_model=_seasonal_average_model(12) if model_name == 'AutoCES' else None,
+            )
             subset = df[df['unique_id'].isin(uids)]
             try:
                 fcst = _statsforecast_forecast_with_conformal(sf_one, subset, h)
@@ -3462,6 +4251,11 @@ class ClassicalForecasts:
         out['upper_95'] = out['upper_95'].clip(lower=out['yhat'])
         out['upper_90'] = out['upper_90'].clip(lower=out['yhat'], upper=out['upper_95'])
         out['upper_70'] = out['upper_70'].clip(lower=out['yhat'], upper=out['upper_90'])
+        for uid in floor_uids:
+            y_u = np.trim_zeros(y_hist_by_uid[uid], 'f')
+            ok, tail_mean = _recent_tail_stable_level(y_u, max_cv=0.70)
+            if ok:
+                _apply_recent_level_floor(out, uid, tail_mean)
         return out.sort_values(['unique_id', 'ds']).reset_index(drop=True)
 
     # ---------- Public: daily path ----------
@@ -3499,6 +4293,10 @@ class ClassicalForecasts:
                                 serv_lev: float = 0.95,
                                 trials: int = 2000) -> float:
         """
+        Total demand over ``L`` periods (months on monthly data), NOT safety stock.
+        Its spread is this year minus last year, so growth counts as uncertainty.
+        For safety stock use :meth:`safety_stock`.
+
         If quantiles are available from TimeGPT, use them period-wise + MC to approximate
         the lead-time total. Otherwise, bootstrap residuals around point forecast.
         """

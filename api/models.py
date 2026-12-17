@@ -52,15 +52,39 @@ class ForecastRequest(BaseModel):
     auto_model_lookback_days: Optional[int] = None  # Use only last N days per item
     auto_model_lookback_periods: Optional[int] = None  # Use only last N observations per item
 
-    # Easter items (paskavara). Empty / omitted = current AutoModel, unchanged.
-    # Monthly local forecasts only: strip the Feb/Mar/Apr event from history, place it
-    # on this year's months after the fit (window Easter−56 through Easter−1).
+    # Last closed month (YYYY-MM-01). Every item's forecast starts the month after.
+    history_end: Optional[str] = None
+    # Easter items the user has ticked. Monthly local forecasts move their history
+    # onto the coming Easter. Empty / omitted leaves every item unchanged.
     easter_item_ids: Optional[List[str]] = Field(
         default=None,
         validation_alias=AliasChoices(
             'easter_item_ids', 'easterItemIds', 'paskavara_item_ids', 'paskavaraItemIds'
         ),
     )
+
+
+class SafetyStockRequest(BaseModel):
+    """Ask the engine for safety stock. The app sends finished days per item."""
+    sim_input_his: List[Dict[str, Any]]
+    days: Dict[str, Any]
+    service_level: Optional[Any] = None
+    start_date: Optional[str] = None
+    history_end: Optional[str] = None
+    final_forecast: Optional[List[Dict[str, Any]]] = None
+    forecast_periods: int = 12
+    season_length: int = 12
+    freq: str = 'M'
+    mode: str = 'local'
+    local_model: str = 'auto_model'
+    auto_model_metric: Optional[str] = None
+    auto_model_cv_h: Optional[int] = None
+    auto_model_n_windows: Optional[int] = None
+    auto_model_lookback_days: Optional[int] = None
+    auto_model_lookback_periods: Optional[int] = None
+    # Easter items the user has ticked. Their history is lined up on the coming
+    # Easter before safety stock is calculated. Empty leaves the history as sent.
+    easter_item_ids: Optional[List[str]] = None
 
 
 class ForecastResponse(BaseModel):
