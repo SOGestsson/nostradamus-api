@@ -1219,6 +1219,7 @@ def calculate_safety_stock(request: SafetyStockRequest):
             n_windows=n_windows,
             lookback_days=request.auto_model_lookback_days,
             lookback_periods=request.auto_model_lookback_periods,
+            locked_model=request.model_by_item,
         )
         return _json_value({'now': _json_records(now), 'monthly': _json_records(monthly)})
     except ValueError as exc:

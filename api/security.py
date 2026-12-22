@@ -34,6 +34,8 @@ LOCAL_FORECAST_PATHS = frozenset({
     "/api/v1/forecast/generate_daily",
     "/api/v1/forecast/generate_async",
     "/api/v1/forecast/generate_job",
+    # Same access as /generate. The app calls this right after a forecast, with no key.
+    "/api/v1/forecast/safety_stock",
 })
 
 LOCAL_FORECAST_PREFIXES = (

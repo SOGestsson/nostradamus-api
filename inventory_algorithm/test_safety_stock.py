@@ -152,6 +152,15 @@ def test_start_date_inside_a_month():
         need(h, 60, start_date='2026-11-16')
 
 
+def test_known_model_is_kept_when_the_service_level_changes():
+    h = hist(noisy_summer())
+    first, _ = need(h, 60, 0.95)
+    model = str(first['model_used'].iloc[0])
+    again, _ = need(h, 60, 0.98, locked_model={'a': model})
+    assert str(again['model_used'].iloc[0]) == model
+    assert again['safety_stock'].iloc[0] != first['safety_stock'].iloc[0]
+
+
 def test_planner_quantity_moves_the_safety_stock():
     h = hist(noisy_summer())
     base, m = need(h, 60)

@@ -1,0 +1,15 @@
+---
+description: Safety stock must stay callable with the forecast
+globs: api/security.py,api/v1/forecast.py,api/models.py
+alwaysApply: false
+---
+
+Read the "When the user changes safety stock" section in
+purch_sys_customers `docs/m7-chart-rules.md` before changing forecast auth or
+`POST /api/v1/forecast/safety_stock`.
+
+The M7 app calls `/generate` and `/safety_stock` on the same server, with no API key.
+Both are open when no partner keys are set (`LOCAL_FORECAST_PATHS`). Keep them together.
+Do not close `/generate` to match, and do not leave `/safety_stock` off that list.
+
+Changing an item's service level stores a new safety stock. It does not require a new forecast.

@@ -2812,6 +2812,7 @@ class ClassicalForecasts:
         start_date: Optional[Any] = None,
         final_forecast: Optional[pd.DataFrame] = None,
         use_seasonal_average: bool = True,
+        locked_model: Optional[dict] = None,
     ) -> pd.DataFrame:
         """Select best StatsForecast model per series and forecast.
 
@@ -3498,6 +3499,23 @@ class ClassicalForecasts:
         # Per uid/model: (positive excess, predicted level) pairs from CV holdouts.
         cv_excess_by_uid_model: dict[str, dict[str, list[tuple[float, float]]]] = {str(uid): {} for uid in counts.index}
 
+        # A service-level change does not need a new model. Skip the search for those items.
+        locked = {
+            str(uid): str(name)[: -len(FLOOR_SUFFIX)] if str(name).endswith(FLOOR_SUFFIX) else str(name)
+            for uid, name in (locked_model or {}).items() if str(name).strip()
+        }
+        if locked:
+            known = {name for name, _factory in _build_candidate_model_factories(int(season_for_models))}
+            known.add(SEASONAL_AVERAGE)
+            for uid, model_name in locked.items():
+                if uid not in best_by_uid or model_name not in known:
+                    continue
+                best_by_uid[uid] = model_name
+                competing_uid = [item for item in competing_uid if item != uid]
+                for bucket_uids in buckets.values():
+                    if uid in bucket_uids:
+                        bucket_uids.remove(uid)
+
         # Score each bucket with per-model CV (robust to individual model failures).
         for bucket, uids in buckets.items():
             df_bucket = df[df['unique_id'].isin(uids)]
@@ -4065,6 +4083,7 @@ class ClassicalForecasts:
         final_forecast: Optional[pd.DataFrame] = None,
         h: int = 12,
         metric: str = 'robust',
+        locked_model: Optional[dict] = None,
         **panel_args: Any,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Safety stock needed over the next ``days`` days, from AutoModel test errors.
@@ -4103,7 +4122,7 @@ class ClassicalForecasts:
         })
         panel = self.auto_model_forecast_panel(
             hist, h, metric=metric, supply=supply, start_date=start_date,
-            history_end=history_end, final_forecast=final_forecast, **panel_args,
+            history_end=history_end, final_forecast=final_forecast, locked_model=locked_model, **panel_args,
         )
         panel = panel.merge(_normalize_supply(supply).reset_index(), on='unique_id', how='left')
         info = ['days', 'service_level', 'safety_stock_source', 'safety_stock_check', 'model_used']

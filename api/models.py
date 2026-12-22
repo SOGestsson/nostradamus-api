@@ -85,6 +85,8 @@ class SafetyStockRequest(BaseModel):
     # Easter items the user has ticked. Their history is lined up on the coming
     # Easter before safety stock is calculated. Empty leaves the history as sent.
     easter_item_ids: Optional[List[str]] = None
+    # Model already chosen for the item. A service-level change reuses it instead of searching again.
+    model_by_item: Optional[Dict[str, str]] = None
 
 
 class ForecastResponse(BaseModel):
