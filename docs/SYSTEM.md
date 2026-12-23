@@ -91,6 +91,14 @@ Today:
    stock and shows the error.
 5. When service level, production days or a forecast month is changed on one
    item, the app calls `/safety_stock` for that item with its stored model.
+6. After a successful run, an item that was part of the run but had no history
+   to send loses its stored model forecast and its calculated safety stock.
+   This applies to a full run, selected items and one item. If a location is
+   selected, only that location's forecast is removed. A hand-typed quantity,
+   a hand-set safety stock value and markaðsinngrip stay. If an item was sent
+   and came back with an error, or the call failed, the old forecast and
+   safety stock stay. The run message lists the items whose forecast was
+   removed.
 
 Without `days`, `/generate`, `/generate_async` and `/generate_job` answer as a
 forecast only. Other setups use the same API that way.
