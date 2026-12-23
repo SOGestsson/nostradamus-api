@@ -163,8 +163,8 @@ settings per item.
 
 | Button | File | Today |
 |---|---|---|
-| Flytja út spá | `spa.csv`, final forecast per month | The table above. A month with only markaðsinngrip is 0. An item that is not forecast, with neither a hand-typed quantity nor markaðsinngrip, has an empty field. |
-| Same file, optional safety stock column | | Hand value, otherwise the number from the forecast API. Empty if there is none. |
+| Flytja út spá | `spa.csv`, final forecast per month | The table above. A month with only markaðsinngrip is 0. An item that is not forecast, with neither a hand-typed quantity nor markaðsinngrip, has an empty field. Every month is a whole number. Empty stays empty and 0 stays 0. Stored numbers and the screen do not change. |
+| Same file, optional safety stock column | | Hand value, otherwise the number from the forecast API. Empty if there is none. A written number is a whole number. |
 | Flytja út öryggisbirgðir | `oryggisbirgdir.txt` | Hand value, otherwise the number from the forecast API. Items without a number are left out and listed on screen. Never 0 for a missing number. |
 
 ## Rules
