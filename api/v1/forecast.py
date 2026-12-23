@@ -9,6 +9,7 @@ import asyncio
 import uuid
 from datetime import datetime
 from typing import Dict, Any, List, Optional
+import numpy as np
 import pandas as pd
 from pandas.tseries.frequencies import to_offset
 
@@ -242,10 +243,29 @@ def _results_from_panel(panel: pd.DataFrame, id_map: dict, groups: dict) -> list
     return results
 
 
-def _auto_model_results(forecaster: ClassicalForecasts, df_his: pd.DataFrame, request: ForecastRequest, freq_req: str) -> list:
-    """Normal items on the history as sent. Ticked Easter items on the moved history."""
+def _auto_model_results(
+    forecaster: ClassicalForecasts,
+    df_his: pd.DataFrame,
+    request: ForecastRequest,
+    freq_req: str,
+    supply=None,
+    start_date=None,
+    final_forecast=None,
+) -> tuple[list, pd.DataFrame]:
+    """Normal items on the history as sent. Ticked Easter items on the moved history.
+
+    supply is omitted on a plain forecast. With supply, the same engine run also
+    writes the safety stock columns. Do not call safety_stock() afterwards.
+    """
 
     options = _auto_model_options(request)
+    extra = {}
+    if supply is not None:
+        extra = {
+            'supply': supply,
+            'start_date': start_date,
+            'final_forecast': final_forecast,
+        }
     easter_ids = set(_easter_item_ids(request, freq_req))
     key = df_his['item_id'].map(lambda value: str(value).strip())
     easter_mask = key.isin(easter_ids)
@@ -258,6 +278,7 @@ def _auto_model_results(forecaster: ClassicalForecasts, df_his: pd.DataFrame, re
             h=request.forecast_periods,
             history_end=request.history_end,
             **options,
+            **extra,
         )
         panels.append(panel)
         if forecaster.selection_report is not None:
@@ -271,6 +292,7 @@ def _auto_model_results(forecaster: ClassicalForecasts, df_his: pd.DataFrame, re
             request.forecast_periods,
             request.history_end,
             **options,
+            **extra,
         )
         panels.append(panel)
         if forecaster.selection_report is not None:
@@ -283,7 +305,51 @@ def _auto_model_results(forecaster: ClassicalForecasts, df_his: pd.DataFrame, re
             for row in forecaster.selection_report.itertuples(index=False)
         }
     panel = pd.concat(panels, ignore_index=True) if panels else pd.DataFrame()
-    return _results_from_panel(panel, id_map, groups)
+    return _results_from_panel(panel, id_map, groups), panel
+
+
+def _per_item_values(ids: list[str], value) -> list:
+    if isinstance(value, dict):
+        lookup = {str(key): item for key, item in value.items()}
+        return [lookup.get(uid) for uid in ids]
+    return [value] * len(ids)
+
+
+def _supply_from_generate(request: ForecastRequest, df_his: pd.DataFrame) -> pd.DataFrame:
+    """Days and service level for the generate call. Same checks as /safety_stock."""
+
+    from inventory_algorithm.classical_forecasts import _normalize_supply
+
+    ids = [str(value) for value in df_his['item_id'].unique()]
+    supply = pd.DataFrame({
+        'unique_id': ids,
+        'days': _per_item_values(ids, request.days),
+        'service_level': _per_item_values(ids, request.service_level),
+    })
+    _normalize_supply(supply)
+    return supply
+
+
+def _safety_tables(panel: pd.DataFrame, supply: pd.DataFrame, start_date) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Same now/monthly tables as ClassicalForecasts.safety_stock, from this panel."""
+
+    from inventory_algorithm.classical_forecasts import _normalize_supply
+
+    if panel is None or panel.empty or 'safety_stock_now' not in panel.columns:
+        raise ValueError('safety stock columns are missing from the forecast panel')
+    work = panel.copy()
+    work['unique_id'] = work['unique_id'].astype(str)
+    merged = work.merge(_normalize_supply(supply).reset_index(), on='unique_id', how='left')
+    info = ['days', 'service_level', 'safety_stock_source', 'safety_stock_check', 'model_used']
+    now = merged.drop_duplicates('unique_id')[['unique_id', 'safety_stock_now', *info]]
+    now = now.rename(columns={'safety_stock_now': 'safety_stock'}).reset_index(drop=True)
+    first_day = merged.groupby('unique_id')['ds'].min().reindex(now['unique_id']).to_numpy()
+    now.insert(1, 'period_start', first_day if start_date is None else pd.Timestamp(start_date).normalize())
+    monthly = merged[['unique_id', 'ds', 'yhat', 'safety_stock', 'period_forecast', *info]].copy()
+    monthly.insert(2, 'period_start', monthly['ds'])
+    last = np.ceil(pd.to_numeric(monthly['days'])).clip(lower=1) - 1
+    monthly.insert(3, 'period_end', monthly['ds'] + pd.to_timedelta(last, unit='D'))
+    return now, monthly
 
 
 def _reject_timegpt(request: ForecastRequest) -> None:
@@ -354,6 +420,12 @@ def generate_forecast(request: ForecastRequest):
       before the model is chosen. Nothing is added afterwards. Unmarked items are unchanged.
     - Omitted or empty: current AutoModel behaviour, unchanged.
     - Aliases: paskavara_item_ids, easterItemIds
+
+    **days**, **service_level**, **start_date**, **final_forecast** (optional):
+    Same meaning as POST /safety_stock. Omit days: the answer is a forecast only,
+    with no safety stock fields. With days, the engine runs once and the answer
+    also has now and monthly. Missing safety stock is null, never 0.
+    If only safety stock fails, the forecast is still returned with safety_stock_error.
     
     **season_length** (default: 12): Length of one seasonal cycle
     - 7 = weekly seasonality (for daily data)
@@ -449,8 +521,33 @@ def generate_forecast(request: ForecastRequest):
         print(f"Generating forecasts for {len(unique_items)} items")
 
         # Auto-select best StatsForecast model per item (explicitly not TimeGPT/LightGPT)
+        safety_now = safety_monthly = None
+        safety_error = None
+        want_safety = request.days is not None
+        if want_safety and not (request.mode == 'local' and request.local_model in ('auto_model', 'automodel')):
+            raise ValueError('days requires local_model=auto_model')
         if request.mode == 'local' and request.local_model in ('auto_model', 'automodel'):
-            results = _auto_model_results(forecaster, df_his, request, freq_req)
+            supply = None
+            final = None
+            if want_safety:
+                supply = _supply_from_generate(request, df_his)
+                final = pd.DataFrame(request.final_forecast) if request.final_forecast else None
+            try:
+                results, panel = _auto_model_results(
+                    forecaster, df_his, request, freq_req,
+                    supply=supply, start_date=request.start_date, final_forecast=final,
+                )
+                if want_safety:
+                    try:
+                        safety_now, safety_monthly = _safety_tables(panel, supply, request.start_date)
+                    except Exception as exc:
+                        safety_error = str(exc).strip() or type(exc).__name__
+            except Exception as exc:
+                if not want_safety:
+                    raise
+                # Forecast can still be saved. Old safety stock stays in the app.
+                safety_error = str(exc).strip() or type(exc).__name__
+                results, _panel = _auto_model_results(forecaster, df_his, request, freq_req)
         else:
             for item_id in unique_items:
                 try:
@@ -497,15 +594,28 @@ def generate_forecast(request: ForecastRequest):
         
         print(f"Forecast generation completed: {len(results)} items processed")
 
-        return _json_value({
+        body = {
             'forecasts': results,
             'total_items': len(unique_items),
             'mode': request.mode,
             'model': request.local_model if request.mode == 'local' else 'timegpt',
             'periods': request.forecast_periods,
             'frequency': freq_req
-        })
-            
+        }
+        if want_safety:
+            if safety_error:
+                body['safety_stock_error'] = safety_error
+            else:
+                body['now'] = _json_records(safety_now)
+                body['monthly'] = _json_records(safety_monthly)
+        return _json_value(body)
+
+    except ValueError as e:
+        if request.days is not None:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(status_code=500, detail=_failure_detail(e, "Forecast error")) from e
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=_failure_detail(e, "Forecast error")) from e
 
@@ -678,6 +788,9 @@ async def generate_forecast_async(request: ForecastRequest):
     try:
         print(f"Starting async forecast generation with mode: {request.mode}")
         _reject_timegpt(request)
+        # With days, use the same one-call path as /generate. Without days, keep today's async path.
+        if request.days is not None:
+            return await asyncio.to_thread(generate_forecast, request)
 
         # Safety: auto_model is StatsForecast-only; disallow accidental TimeGPT mode.
         if request.local_model in ('auto_model', 'automodel') and request.mode != 'local':
@@ -711,7 +824,7 @@ async def generate_forecast_async(request: ForecastRequest):
         print(f"Generating async forecasts for {len(unique_items)} items")
 
         if request.mode == 'local' and request.local_model in ('auto_model', 'automodel'):
-            results = await asyncio.to_thread(_auto_model_results, forecaster, df_his, request, freq_req)
+            results, _panel = await asyncio.to_thread(_auto_model_results, forecaster, df_his, request, freq_req)
         else:
             for item_id in unique_items:
                 try:

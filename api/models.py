@@ -62,6 +62,12 @@ class ForecastRequest(BaseModel):
             'easter_item_ids', 'easterItemIds', 'paskavara_item_ids', 'paskavaraItemIds'
         ),
     )
+    # Optional safety stock on the same call. Omit days: the answer stays a forecast only.
+    # Same meaning as POST /safety_stock. Other setups keep sending no days.
+    days: Optional[Any] = None
+    service_level: Optional[Any] = None
+    start_date: Optional[str] = None
+    final_forecast: Optional[List[Dict[str, Any]]] = None
 
 
 class SafetyStockRequest(BaseModel):
