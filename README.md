@@ -1,3 +1,5 @@
+Read `docs/SYSTEM.md` first.
+
 # Inventory Simulation API
 
 FastAPI application for inventory optimization and forecasting using Monte Carlo simulations.
@@ -193,6 +195,32 @@ Router aggregation:
 - **Pandas 2.3.3**: Data manipulation
 - **Pydantic 2.12.4**: Data validation
 - **uvicorn 0.38.0**: ASGI server
+
+## Forecast and safety stock
+
+These endpoints are the forecast API used by M7. The simulation endpoints above are a separate first API.
+
+- `POST /api/v1/forecast/generate` — monthly or daily forecast. Optional `days`, `service_level`, `start_date` and `final_forecast` add safety stock from the same engine run. Without `days`, the answer is a forecast only.
+- `POST /api/v1/forecast/generate_async` — the same request and answer, off the event loop.
+- `POST /api/v1/forecast/generate_job` — the same request as a background job.
+- `POST /api/v1/forecast/safety_stock` — safety stock for a change on one item. The full M7 run uses `/generate` with `days`.
+
+Missing safety stock is null, never 0. If only the safety stock part fails, `/generate` still returns the forecast and `safety_stock_error`.
+
+## Known test failures
+
+These tests in `tests/` fail today. Do not change the engine or the tests to make them pass unless Pálmi asks.
+
+- `tests/test_auto_model_event_seasonal.py::test_event_seasonal_fires_on_recurring_december_peaks`
+- `tests/test_auto_model_event_seasonal_dead_zone.py::test_event_seasonal_29m_two_summer_peaks_produces_peaked_jul_forecast`
+- `tests/test_auto_model_event_seasonal_dead_zone.py::test_broad_summer_hump_28m_produces_peaked_jul_forecast`
+- `tests/test_auto_model_event_seasonal_dead_zone.py::test_broad_summer_hump_28m_with_n_windows_1_picks_seasonal`
+- `tests/test_auto_model_event_seasonal_dead_zone.py::test_event_seasonal_29m_with_leading_zeros_produces_peaked_jul_forecast`
+- `tests/test_auto_model_event_seasonal_dead_zone.py::test_dead_zone_does_not_fire_on_non_event_seasonal`
+- `tests/test_auto_model_ma_family.py::test_auto_model_level_shift_cohort_prefers_ma_family`
+- `tests/test_auto_model_stable_tail.py::test_forecast_after_level_drop_follows_the_recent_level`
+- `tests/test_on_order_date_parsing.py::test_on_order_mixed_iso_dates_map_to_sim_delivery`
+- `tests/test_panel_pre_gap_trim.py::test_year_gap_summer_seasonal_item_recovers_seasonal_pick`
 
 ## Documentation
 

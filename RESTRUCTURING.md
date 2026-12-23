@@ -1,3 +1,5 @@
+This file only describes the first simulation API.
+
 # Code Restructuring Summary
 
 ## What Was Changed

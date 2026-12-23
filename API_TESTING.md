@@ -1,3 +1,5 @@
+This file only describes the first simulation API.
+
 # Inventory Simulation API - Testing Guide
 
 ## Overview
