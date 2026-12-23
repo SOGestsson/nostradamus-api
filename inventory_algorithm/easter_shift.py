@@ -133,8 +133,6 @@ def forecast_with_easter_shift(
     """
     end = _month_start(last_month)
     aligned = align_history_to_next_easter(hist, end)
-    # Two extra months, so a season that moves earlier has days to take from.
-    panel = forecaster.auto_model_forecast_panel(aligned, h=int(h) + 2, history_end=end, **model_args)
     reference = next_easter(end)
     same_day = _same_day_every_year(reference)
 
@@ -142,13 +140,21 @@ def forecast_with_easter_shift(
         # Until and including the coming Easter the forecast is already right.
         return easter_sunday(year) if year > reference.year else same_day(year)
 
+    def move(months: pd.DatetimeIndex, values: np.ndarray) -> np.ndarray:
+        path = pd.Series(np.asarray(values, dtype=float), index=pd.DatetimeIndex(months))
+        moved = _to_months(_move_seasons(_monthly_to_daily(path, same_day), same_day, actual))
+        return moved.reindex(path.index).to_numpy()
+
+    # Two extra months, so a season that moves earlier has days to take from.
+    # With supply given, the safety stock must follow the moved forecast.
+    panel = forecaster.auto_model_forecast_panel(
+        aligned, h=int(h) + 2, history_end=end, move_forecast=move, **model_args,
+    )
     value_cols = [c for c in ('yhat', 'upper_70', 'upper_90', 'upper_95') if c in panel.columns]
     parts = []
     for _uid, g in panel.groupby('unique_id', sort=False):
         g = g.sort_values('ds').copy()
         for col in value_cols:
-            months = pd.Series(g[col].to_numpy(dtype=float), index=pd.DatetimeIndex(g['ds']))
-            moved = _to_months(_move_seasons(_monthly_to_daily(months, same_day), same_day, actual))
-            g[col] = moved.reindex(months.index).to_numpy()
+            g[col] = move(pd.DatetimeIndex(g['ds']), g[col].to_numpy(dtype=float))
         parts.append(g.head(int(h)))
     return pd.concat(parts, ignore_index=True)

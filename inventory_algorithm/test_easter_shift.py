@@ -97,3 +97,15 @@ def test_season_after_the_coming_easter_gets_its_own_date(monkeypatch):
 def test_unfinished_month_is_left_out():
     h = pd.concat([monthly(egg()), pd.DataFrame({'item_id': ['a'], 'day': [pd.Timestamp('2026-12-01')], 'actual_sale': [999.0]})])
     assert align_history_to_next_easter(h, LAST)['day'].max() == pd.Timestamp(LAST)
+
+
+def test_safety_stock_follows_the_moved_forecast():
+    """After the coming Easter, forecast and safety stock use the same dates."""
+    end = pd.Timestamp('2026-02-28')
+    h = monthly(egg())
+    h = h[h['day'] <= end]
+    item = str(h['item_id'].iloc[0])
+    supply = pd.DataFrame({'unique_id': [item], 'days': [37.0], 'service_level': [0.95]})
+    o = forecast_with_easter_shift(ClassicalForecasts(freq='M', season_length=12), h, 12, end, supply=supply, start_date='2026-03-10')
+    # 37 days are the whole month and the first days of the next one.
+    assert (o['period_forecast'] >= 0.999 * o['yhat']).all()

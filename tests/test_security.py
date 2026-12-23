@@ -27,6 +27,7 @@ def _reset_missing_key_log():
         "/api/v1/forecast/generate_daily",
         "/api/v1/forecast/generate_async",
         "/api/v1/forecast/generate_job",
+        "/api/v1/forecast/safety_stock",
         "/api/v1/forecast/jobs/abc-123",
         "/api/v1/forecast/jobs/abc-123/",
         "/api/v1/lightgbm/train",

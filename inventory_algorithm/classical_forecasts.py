@@ -2474,6 +2474,7 @@ def _attach_test_error_columns(
     period_errors: Optional[dict[str, list[TestWindow]]] = None,
     start_date: Optional[pd.Timestamp] = None,
     final_forecast: Optional[dict[tuple[str, pd.Timestamp], float]] = None,
+    move_forecast: Optional[Callable[[pd.DatetimeIndex, np.ndarray], np.ndarray]] = None,
 ) -> pd.DataFrame:
     """Add safety stock (and, if asked, replace upper limits) from test errors.
 
@@ -2546,9 +2547,9 @@ def _attach_test_error_columns(
             months = max(1, int(round(days / DAYS_PER_MONTH)))
             starts = pd.DatetimeIndex(out.loc[idx, 'ds'])
             # What goes out is the planner's final quantity where one is given.
-            final = path.copy()
+            final = path.copy() if move_forecast is None else np.asarray(move_forecast(starts, path), dtype=float)
             if final_forecast:
-                final = np.array([final_forecast.get((uid, d), p) for d, p in zip(starts, path)], dtype=float)
+                final = np.array([final_forecast.get((uid, d), p) for d, p in zip(starts, final)], dtype=float)
             p_windows = (period_errors or {}).get(uid) if source == 'test_errors' else None
             if p_windows:
                 # Forecasts made one month apart, each tested on exactly this period.
@@ -2812,6 +2813,8 @@ class ClassicalForecasts:
         start_date: Optional[Any] = None,
         final_forecast: Optional[pd.DataFrame] = None,
         use_seasonal_average: bool = True,
+        locked_model: Optional[dict] = None,
+        move_forecast: Optional[Callable[[pd.DatetimeIndex, np.ndarray], np.ndarray]] = None,
     ) -> pd.DataFrame:
         """Select best StatsForecast model per series and forecast.
 
@@ -2821,6 +2824,9 @@ class ClassicalForecasts:
             month after. None keeps each item starting after its own last row.
         supply, start_date, final_forecast: see :meth:`safety_stock`. Adds the
             safety stock columns of :func:`_attach_test_error_columns`.
+        move_forecast: changes one item's forecast (months, values) before the
+            safety stock is sized, when the caller moves the forecast afterwards
+            (Easter items). ``yhat`` itself is returned unmoved.
         limits_from_test_errors: calculate upper_70/90/95 from the same test
             errors as the safety stock.
         use_seasonal_average: monthly items with 18+ months since the first sale
@@ -3498,6 +3504,23 @@ class ClassicalForecasts:
         # Per uid/model: (positive excess, predicted level) pairs from CV holdouts.
         cv_excess_by_uid_model: dict[str, dict[str, list[tuple[float, float]]]] = {str(uid): {} for uid in counts.index}
 
+        # A service-level change does not need a new model. Skip the search for those items.
+        locked = {
+            str(uid): str(name)[: -len(FLOOR_SUFFIX)] if str(name).endswith(FLOOR_SUFFIX) else str(name)
+            for uid, name in (locked_model or {}).items() if str(name).strip()
+        }
+        if locked:
+            known = {name for name, _factory in _build_candidate_model_factories(int(season_for_models))}
+            known.add(SEASONAL_AVERAGE)
+            for uid, model_name in locked.items():
+                if uid not in best_by_uid or model_name not in known:
+                    continue
+                best_by_uid[uid] = model_name
+                competing_uid = [item for item in competing_uid if item != uid]
+                for bucket_uids in buckets.values():
+                    if uid in bucket_uids:
+                        bucket_uids.remove(uid)
+
         # Score each bucket with per-model CV (robust to individual model failures).
         for bucket, uids in buckets.items():
             df_bucket = df[df['unique_id'].isin(uids)]
@@ -3890,6 +3913,7 @@ class ClassicalForecasts:
             period_errors=period_errors,
             start_date=None if start_date is None else pd.Timestamp(start_date).normalize(),
             final_forecast=final_map,
+            move_forecast=move_forecast,
             test_errors={u: test_errors.get(u, {}).get(m, []) for u, m in best_by_uid.items()},
             y_hist_by_uid=y_hist_by_uid,
             dead_uids=dead_sku_uid,
@@ -4065,6 +4089,7 @@ class ClassicalForecasts:
         final_forecast: Optional[pd.DataFrame] = None,
         h: int = 12,
         metric: str = 'robust',
+        locked_model: Optional[dict] = None,
         **panel_args: Any,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Safety stock needed over the next ``days`` days, from AutoModel test errors.
@@ -4103,7 +4128,7 @@ class ClassicalForecasts:
         })
         panel = self.auto_model_forecast_panel(
             hist, h, metric=metric, supply=supply, start_date=start_date,
-            history_end=history_end, final_forecast=final_forecast, **panel_args,
+            history_end=history_end, final_forecast=final_forecast, locked_model=locked_model, **panel_args,
         )
         panel = panel.merge(_normalize_supply(supply).reset_index(), on='unique_id', how='left')
         info = ['days', 'service_level', 'safety_stock_source', 'safety_stock_check', 'model_used']

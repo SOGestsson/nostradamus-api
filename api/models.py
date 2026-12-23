@@ -62,6 +62,12 @@ class ForecastRequest(BaseModel):
             'easter_item_ids', 'easterItemIds', 'paskavara_item_ids', 'paskavaraItemIds'
         ),
     )
+    # Optional safety stock on the same call. Omit days: the answer stays a forecast only.
+    # Same meaning as POST /safety_stock. Other setups keep sending no days.
+    days: Optional[Any] = None
+    service_level: Optional[Any] = None
+    start_date: Optional[str] = None
+    final_forecast: Optional[List[Dict[str, Any]]] = None
 
 
 class SafetyStockRequest(BaseModel):
@@ -85,6 +91,8 @@ class SafetyStockRequest(BaseModel):
     # Easter items the user has ticked. Their history is lined up on the coming
     # Easter before safety stock is calculated. Empty leaves the history as sent.
     easter_item_ids: Optional[List[str]] = None
+    # Model already chosen for the item. A service-level change reuses it instead of searching again.
+    model_by_item: Optional[Dict[str, str]] = None
 
 
 class ForecastResponse(BaseModel):
