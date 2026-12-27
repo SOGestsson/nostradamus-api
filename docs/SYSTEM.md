@@ -44,6 +44,13 @@ decide what a user can open.
 - A change to shared code (login, layout, table API, forecast API) reaches all
   setups. Say which ones before you make it.
 
+## Purchasing chat
+
+Today: `consumables`, `demo` (`smart_stock`), `drilling` and `bc` have a Chat
+page that is only the assistant. It reads the signed-in database with the
+purchasing MCP tools. Optimal Plan stays as it is. `goa` and `kfc` do not show
+this page. `list_zero_stock` lists items whose stock is 0.
+
 ## Development and deployment are separate
 
 This file is about the code. Development runs on Pálmi's Mac with a copy of
