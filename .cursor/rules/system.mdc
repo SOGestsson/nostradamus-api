@@ -3,4 +3,4 @@ description: Read the system description before changing the forecast API
 alwaysApply: true
 ---
 
-Read `docs/SYSTEM.md` first. If that file, another document and the code disagree, tell Pálmi and wait.
+Read `docs/SYSTEM.md` first. If that file, another document and the code disagree, tell Pálmi or Sigurður and wait.

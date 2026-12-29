@@ -2,12 +2,14 @@
 
 Status 23 December 2026. For everyone who works on the code, people and agents.
 
-**If this file, another document and the code disagree, tell Pálmi and wait.**
+**If this file, another document and the code disagree, tell Pálmi or Sigurður and wait.**
 Do not assume that any of them is right, and do not change one to match another.
 
-"Today" below means checked in the code. "Decided" means Pálmi has decided it,
-but it is not built yet. Build it only when a message from Pálmi asks for it,
+"Today" below means checked in the code. "Decided" means Pálmi or Sigurður has decided it,
+but it is not built yet. Build it only when a message from Pálmi or Sigurður asks for it,
 and then change the text here.
+
+Pálmi and Sigurður have the same rights in this file.
 
 ## The parts
 
@@ -29,7 +31,9 @@ See `purch_sys_customers/docs/simulation-performance.md`.
 The Spá tab and Classical inv sim on the item page use the same forecast engine
 as M7 Spá: `POST /api/v1/forecast/generate` with `local_model=auto_model`. The
 model is chosen by that competition, not by the item's seasonal, trend or flat
-class, and the page has no model dropdown. Other controls, such as forecast
+class, and the page has no model dropdown. The item header shows Forecasting
+Method from that forecast: `flat_line` when the monthly forecast is flat,
+otherwise `seasonal` or `trend` from the model that was chosen. Other controls, such as forecast
 length and history length, stay. The same call returns safety stock. `days` is
 lead time plus order frequency (Pöntunartíðni). Missing lead time, order
 frequency or service level uses 30, 30 and 95%. The graph draws the monthly
@@ -37,6 +41,14 @@ safety stock as "Reiknaðar öryggisbirgðir". Classical inv sim buys up to the
 highest interpolated safety stock over the coming lead time plus order
 frequency. The monthly values are the anchors on the 1st. A missing month is
 not treated as 0.
+
+The Sjálfvirkt tab runs a 30-period forecast after Vista og keyra. If that
+forecast is a flat line, the tab shows Monte Carlo. Otherwise it shows
+Classical inv sim. When Classical inv sim is on that chart, the graph draws
+the monthly safety stock as "Reiknaðar öryggisbirgðir". On BC, a checkbox on
+that tab draws both inventory series on the same chart. The checkbox is off
+by default, so the tab still shows the auto choice. When the checkbox is on,
+the same safety stock line is drawn.
 
 ## Setups on the same code
 
@@ -69,7 +81,7 @@ This file is about the code. Development runs on Pálmi's Mac with a copy of
 Góa's data, and nothing done there touches a customer.
 How a customer server is built is described only in
 `purch_sys_customers/deploy/m7/` (Docker). Do not mix the two, and do not
-deploy unless Pálmi asks.
+deploy unless Pálmi or Sigurður asks.
 
 ## Logins
 
@@ -196,7 +208,7 @@ settings per item.
 ## Rules
 
 1. No ERP names, customer names or item numbers in the forecast API or shared code.
-2. Do not change how the app looks unless Pálmi asks. Graph rules:
+2. Do not change how the app looks unless Pálmi or Sigurður asks. Graph rules:
    `purch_sys_customers/docs/m7-chart-rules.md`.
 3. Imported ERP data, such as ABC, is not changed in the app.
 4. Apply engine changes as diffs against the current code and run all tests.
@@ -210,7 +222,7 @@ settings per item.
 |---|---|
 | `M7_Spar_umfangslysing_v2.docx` | The scope agreed for the forecast. Not in the repos. Not compared with this file yet. |
 | `m7-chart-rules.md` | Current |
-| `m7-forecast-handoff.md` | Pages and logins are right. If this file and another document disagree, ask Pálmi. |
+| `m7-forecast-handoff.md` | Pages and logins are right. If this file and another document disagree, ask Pálmi or Sigurður. |
 | `README`, `ARCHITECTURE`, `API_TESTING`, `RESTRUCTURING` in `nostradamus-api` | The README lists the forecast and safety stock endpoints. ARCHITECTURE, API_TESTING and RESTRUCTURING only describe the first simulation API. |
 
 Pálmi keeps the test results for model selection, Easter and safety stock outside
