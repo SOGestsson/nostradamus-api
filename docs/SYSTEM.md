@@ -26,6 +26,18 @@ The purchasing pages also call a separate simulation service at
 used for Brimborg.
 See `purch_sys_customers/docs/simulation-performance.md`.
 
+The Spá tab and Classical inv sim on the item page use the same forecast engine
+as M7 Spá: `POST /api/v1/forecast/generate` with `local_model=auto_model`. The
+model is chosen by that competition, not by the item's seasonal, trend or flat
+class, and the page has no model dropdown. Other controls, such as forecast
+length and history length, stay. The same call returns safety stock. `days` is
+lead time plus order frequency (Pöntunartíðni). Missing lead time, order
+frequency or service level uses 30, 30 and 95%. The graph draws the monthly
+safety stock as "Reiknaðar öryggisbirgðir". Classical inv sim buys up to the
+highest interpolated safety stock over the coming lead time plus order
+frequency. The monthly values are the anchors on the 1st. A missing month is
+not treated as 0.
+
 ## Setups on the same code
 
 Each company has its own database. The login and the page ticks per database

@@ -134,3 +134,13 @@ def test_raw_simulate_number_and_text_ids_in_one_request(client):
     output = _simulate(client, _sim_rows(100) + _sim_rows("A100", daily_forecast=2.0))
     assert [row["item_id"] for row in output[:120]] == [100] * 120
     assert [row["item_id"] for row in output[120:]] == ["A100"] * 120
+
+
+def test_raw_simulate_uses_safety_stock_for_the_order_day(client):
+    rows = _sim_rows(1, daily_forecast=1.0, days=80)
+    for index, row in enumerate(rows):
+        extra = json.loads(row["extra_params"])
+        extra["extra_params"][0]["safety_stock"] = 40 if index < 40 else 5
+        row["extra_params"] = json.dumps(extra)
+    purchases = _purchases(_simulate(client, rows), 1)
+    assert purchases[0] > purchases[40]
