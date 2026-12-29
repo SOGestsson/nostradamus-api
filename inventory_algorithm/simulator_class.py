@@ -167,8 +167,10 @@ class inventory_simulator:
                         # current_purchase_qty = max(0,int(minmax_max - curr_inv_pos))
                         current_purchase_qty = max(0, min(int(minmax_max - inv_pos_at_this_delivery), minmax_max))
 
-                elif inv_pos_at_next_delivery < safetystock:
-                    current_purchase_qty = int(safetystock - inv_pos_at_next_delivery + 0.5)
+                else:
+                    day_safety = safetystock[t] if isinstance(safetystock, list) else safetystock
+                    if inv_pos_at_next_delivery < day_safety:
+                        current_purchase_qty = int(day_safety - inv_pos_at_next_delivery + 0.5)
 
                 if current_purchase_qty > 0:
                     if current_purchase_qty < min_order_qty and current_purchase_qty > 0:
@@ -298,6 +300,19 @@ class inventory_simulator:
             z_value = self.get_key_value_or_default(js, 'service_level', 1.65, func=lambda x: norm.ppf(x))
             safety_stock = self.get_key_value_or_default(js, 'safety_stock',
                                                     z_value * math.sqrt(lead_time) * math.sqrt(the_variance))
+            safety_by_day = []
+            for day_index in range(end_pos - start_pos):
+                day_js = json.loads(dataset_extra_params[start_pos + day_index])
+                day_js = day_js['extra_params'][0]
+                if 'safety_stock' in day_js and day_js['safety_stock'] is not None:
+                    safety_by_day.append(float(day_js['safety_stock']))
+                else:
+                    safety_by_day.append(None)
+            if any(value is not None for value in safety_by_day):
+                safety_stock = [
+                    safety_stock if value is None else value
+                    for value in safety_by_day
+                ]
             backorder = self.get_key_value_or_default(js, 'backorder', False)
 
             # lead_time_forecast and buy_freq_forecast will override the forecast column if the bypass_forecast is set to True
