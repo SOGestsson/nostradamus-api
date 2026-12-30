@@ -36,7 +36,9 @@ Method from that forecast: `flat_line` when the monthly forecast is flat,
 otherwise `seasonal` or `trend` from the model that was chosen. Other controls, such as forecast
 length and history length, stay. The same call returns safety stock. `days` is
 lead time plus order frequency (Pöntunartíðni). Missing lead time, order
-frequency or service level uses 30, 30 and 95%. The graph draws the monthly
+frequency or service level uses 30, 30 and 95%. The service level is the
+value in the item page settings. Changing it recalculates the safety stock
+and the upper bound on Spá and Classical inv sim. The graph draws the monthly
 safety stock as "Reiknaðar öryggisbirgðir". Classical inv sim buys up to the
 highest interpolated safety stock over the coming lead time plus order
 frequency. The monthly values are the anchors on the 1st. A missing month is
